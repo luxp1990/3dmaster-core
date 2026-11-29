@@ -282,12 +282,25 @@ QString ModelLoaderWorker::resolveSafePath(const QString& inputPath) {
     QString tempRoot = QDir::tempPath() + "/3dmaster_alias";
     QDir().mkpath(tempRoot);
 
-    QByteArray hash = QCryptographicHash::hash(inputPath.toUtf8(), QCryptographicHash::Md5).toHex();
-    QString ext = QFileInfo(inputPath).suffix();
+    QFileInfo srcInfo(inputPath);
+    QString cacheKeyStr = QString("%1|%2|%3")
+        .arg(inputPath)
+        .arg(srcInfo.size())
+        .arg(srcInfo.lastModified().toMSecsSinceEpoch());
+    QByteArray hash = QCryptographicHash::hash(cacheKeyStr.toUtf8(), QCryptographicHash::Md5).toHex();
+    QString ext = srcInfo.suffix();
     QString aliasPath = QString("%1/model_%2.%3").arg(tempRoot, QString::fromUtf8(hash), ext);
 
     if (!QFile::exists(aliasPath)) {
-        QFile::copy(inputPath, aliasPath);
+        QString tmpPath = QString("%1.tmp.%2.%3")
+            .arg(aliasPath)
+            .arg(QCoreApplication::applicationPid())
+            .arg(QRandomGenerator::global()->generate());
+        if (QFile::copy(inputPath, tmpPath)) {
+            if (!QFile::rename(tmpPath, aliasPath)) {
+                QFile::remove(tmpPath);
+            }
+        }
     }
 
     // A12: Opportunistically remove stale alias files older than 7 days without deleting the active one
@@ -418,6 +431,10 @@ bool ModelLoaderWorker::parseSTL(const QString& path, ModelDataPtr outModel) {
 
     qint64 fileSize = file.size();
     if (fileSize < 84) return false;
+    if (fileSize > 500000000) { // e.g. > 500MB
+        m_customErrorMessage = master_i18n::tr("STL 文件过大，不支持解析超大型模型", "STL file is too large; oversized models are not supported.");
+        return false;
+    }
 
     QByteArray header = file.read(80);
     if (header.size() < 80) return false;
@@ -666,6 +683,7 @@ bool ModelLoaderWorker::parseSTL(const QString& path, ModelDataPtr outModel) {
         QVector3D curNormal;
         QVector<QVector3D> triVerts;
 
+        uint64_t asciiFacetCount = 0;
         int linesRead = 0;
         while (!in.atEnd()) {
             if (++linesRead % 20000 == 0) {
@@ -676,6 +694,10 @@ bool ModelLoaderWorker::parseSTL(const QString& path, ModelDataPtr outModel) {
             if (line.isEmpty()) continue;
 
             if (line.startsWith("facet normal", Qt::CaseInsensitive)) {
+                if (++asciiFacetCount > 50000000) {
+                    m_customErrorMessage = master_i18n::tr("模型文件损坏或声明的三角形数量不合理", "Corrupted model file or invalid triangle count.");
+                    return false;
+                }
                 auto parts = line.split(' ', Qt::SkipEmptyParts);
                 if (parts.size() >= 5) {
                     bool okX = false, okY = false, okZ = false;
@@ -1090,7 +1112,6 @@ bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
                 }
             }
         }
-
         if (!mmapHandled) {
             QByteArray vBuffer = file.read(totalVBytes);
             const char* vPtr = vBuffer.constData();
@@ -1715,6 +1736,14 @@ struct StepInstance {
     std::optional<QVector3D> partColor;
 };
 
+struct StepWalkContext {
+    static constexpr size_t kMaxInstances = 50000;
+    const ModelLoaderWorker* worker = nullptr;
+    bool limitExceeded = false;
+    bool cancelled = false;
+    size_t visitCount = 0;
+};
+
 static void walkAssemblyTree(const occ::handle<XCAFDoc_ShapeTool>& shapeTool,
                             const occ::handle<XCAFDoc_ColorTool>& colorTool,
                             const TDF_Label& L,
@@ -1723,7 +1752,19 @@ static void walkAssemblyTree(const occ::handle<XCAFDoc_ShapeTool>& shapeTool,
                             std::unordered_map<std::string, int>& entryToProtoId,
                             std::vector<StepInstance>& instances,
                             std::unordered_set<std::string>& recursionGuard,
+                            StepWalkContext& ctx,
                             int depth = 0) {
+    if (ctx.limitExceeded || ctx.cancelled) {
+        return;
+    }
+    if (ctx.worker && (++ctx.visitCount % 1024 == 0) && ctx.worker->isCancelled()) {
+        ctx.cancelled = true;
+        return;
+    }
+    if (instances.size() >= StepWalkContext::kMaxInstances) {
+        ctx.limitExceeded = true;
+        return;
+    }
     if (depth > 64) {
         traceWorkerLog(QString("walkAssemblyTree: Depth limit (64) reached on label, skipping sub-branches."));
         return;
@@ -1748,7 +1789,10 @@ static void walkAssemblyTree(const occ::handle<XCAFDoc_ShapeTool>& shapeTool,
         shapeTool->GetComponents(protoLabel, components, Standard_False);
         for (int i = 1; i <= components.Length(); ++i) {
             walkAssemblyTree(shapeTool, colorTool, components.Value(i), currentLoc,
-                             prototypes, entryToProtoId, instances, recursionGuard, depth + 1);
+                             prototypes, entryToProtoId, instances, recursionGuard, ctx, depth + 1);
+            if (ctx.limitExceeded || ctx.cancelled) {
+                break;
+            }
         }
         recursionGuard.erase(entry);
         return;
@@ -1836,6 +1880,11 @@ static void walkAssemblyTree(const occ::handle<XCAFDoc_ShapeTool>& shapeTool,
         instColor = prototypes[protoId].defaultColor;
     }
 
+    if (instances.size() >= StepWalkContext::kMaxInstances) {
+        ctx.limitExceeded = true;
+        return;
+    }
+
     int nextPartId = static_cast<int>(instances.size() + 1);
     instances.push_back({ nextPartId, instName, protoId, currentLoc, instColor });
 }
@@ -1870,7 +1919,7 @@ bool ModelLoaderWorker::parseSTEP(const QString& path, ModelDataPtr outModel) {
         reader.SetLayerMode(true);
         reader.SetPropsMode(true);
 
-        IFSelect_ReturnStatus status = reader.ReadStream(fsPath.filename().string().c_str(), stream);
+        IFSelect_ReturnStatus status = reader.ReadStream("model.stp", stream);
         if (status != IFSelect_RetDone) {
             traceWorkerLog(QString("parseSTEP: reader.ReadStream failed with status %1").arg(status));
             return false;
@@ -1894,10 +1943,27 @@ bool ModelLoaderWorker::parseSTEP(const QString& path, ModelDataPtr outModel) {
         std::unordered_map<std::string, int> entryToProtoId;
         std::vector<StepInstance> instances;
         std::unordered_set<std::string> recursionGuard;
+        StepWalkContext walkCtx;
+        walkCtx.worker = this;
 
         for (int i = 1; i <= freeShapes.Length(); ++i) {
             walkAssemblyTree(shapeTool, colorTool, freeShapes.Value(i), TopLoc_Location(),
-                             prototypes, entryToProtoId, instances, recursionGuard);
+                             prototypes, entryToProtoId, instances, recursionGuard, walkCtx);
+            if (walkCtx.limitExceeded || walkCtx.cancelled) {
+                break;
+            }
+        }
+
+        if (walkCtx.cancelled || isCancelled()) {
+            return false;
+        }
+        if (walkCtx.limitExceeded) {
+            traceWorkerLog(QString("parseSTEP: Aborted assembly expansion after reaching %1-instance safety limit.")
+                           .arg(StepWalkContext::kMaxInstances));
+            m_customErrorMessage = master_i18n::tr(
+                "安全拦截：装配体展开实例数超过 50,000 个安全上限。",
+                "Security block: assembly expansion exceeded the 50,000-instance safety limit.");
+            return false;
         }
 
         // 双重防御：若装配树仅产出 <=1 个组件，检查 OneShape 内部是否包含多个独立 Solid
@@ -2130,7 +2196,6 @@ bool ModelLoaderWorker::parseGLTF(const QString& path, ModelDataPtr outModel) {
             utf8Path = path.toUtf8();
             ok = provider.Read(TCollection_AsciiString(utf8Path.constData()), shape);
         }
-
         if (!ok || shape.IsNull()) {
             traceWorkerLog("parseGLTF: provider.Read failed or shape is null!");
             return false;
@@ -2230,6 +2295,12 @@ bool ModelLoaderWorker::parse3MF(const QString& path, ModelDataPtr outModel) {
 
         modelXmlData = zip->fileData(modelEntry);
         zip->close();
+
+        if (modelXmlData.size() > kMax3mfModelBytes) {
+            traceWorkerLog(QString("parse3MF: Rejected oversized decompressed .model data (%1 bytes): %2").arg(modelXmlData.size()).arg(modelEntry));
+            m_customErrorMessage = master_i18n::tr("安全拦截：3MF 模型条目解压体积超过 256 MB 上限。", "Security block: 3MF model entry uncompressed size exceeds 256 MB limit.");
+            return false;
+        }
     } catch (...) {
         traceWorkerLog("parse3MF: Caught exception during zip extraction");
         return false;
@@ -2637,9 +2708,14 @@ bool ModelLoaderWorker::parse3MF(const QString& path, ModelDataPtr outModel) {
     };
     std::unordered_set<int> recursionStack;
     int instanceCounter = 0;
+    constexpr int kMax3mfInstances = 50000;
+    constexpr qsizetype kMax3mfMeshes = 200000;
+    bool limitExceeded = false;
+    bool cancelled = false;
 
     std::function<void(int, const QMatrix4x4&, int)> instantiateObject;
     instantiateObject = [&](int objId, const QMatrix4x4& parentTrsf, int depth) {
+        if (limitExceeded || cancelled) return;
         if (depth > 64) return;
         if (recursionStack.count(objId)) return;
         StackGuard guard(recursionStack, objId);
@@ -2650,10 +2726,23 @@ bool ModelLoaderWorker::parse3MF(const QString& path, ModelDataPtr outModel) {
         for (const auto& comp : obj.components) {
             QMatrix4x4 childTrsf = parentTrsf * comp.transform;
             instantiateObject(comp.objectId, childTrsf, depth + 1);
+            if (limitExceeded || cancelled) return;
         }
 
         if (!protoMeshes.contains(objId)) return;
+        if (instanceCounter >= kMax3mfInstances) {
+            limitExceeded = true;
+            return;
+        }
+        if ((instanceCounter & 1023) == 0 && isCancelled()) {
+            cancelled = true;
+            return;
+        }
         const auto& meshes = protoMeshes[objId];
+        if (outModel->meshes.size() + meshes.size() > kMax3mfMeshes) {
+            limitExceeded = true;
+            return;
+        }
         instanceCounter++;
 
         for (const auto& baseMesh : meshes) {
@@ -2667,8 +2756,17 @@ bool ModelLoaderWorker::parse3MF(const QString& path, ModelDataPtr outModel) {
     };
 
     for (const auto& item : buildItems) {
-        if (isCancelled()) return false;
+        if (isCancelled() || cancelled) return false;
         instantiateObject(item.objectId, item.transform, 0);
+        if (cancelled || isCancelled()) return false;
+        if (limitExceeded) {
+            traceWorkerLog(QString("parse3MF: Aborted assembly expansion (instances=%1, meshes=%2).")
+                           .arg(instanceCounter).arg(outModel->meshes.size()));
+            m_customErrorMessage = master_i18n::tr(
+                "安全拦截：3MF 装配体展开超过安全上限（实例数上限 50,000，网格数上限 200,000）。",
+                "Security block: 3MF assembly expansion exceeded safety limit (50,000 instances / 200,000 meshes).");
+            return false;
+        }
     }
 
     traceWorkerLog(QString("parse3MF: Finished loading %1 meshes across %2 prototypes via Prototype Instancing.")
@@ -3098,5 +3196,3 @@ bool ModelLoaderWorker::parsePRT(const QString& path, ModelDataPtr outModel) {
     m_customErrorMessage = hintMsg;
     return false;
 }
-
-
