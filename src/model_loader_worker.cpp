@@ -767,6 +767,8 @@ bool ModelLoaderWorker::parseOBJ(const QString& path, ModelDataPtr outModel) {
     QDir baseDir = fi.dir();
 
     QVector<QVector3D> positions;
+    QVector<QVector4D> colors;
+    QVector<bool> hasPosColor;
     QVector<QVector3D> normals;
     QVector<QVector2D> texCoords;
 
@@ -816,9 +818,30 @@ bool ModelLoaderWorker::parseOBJ(const QString& path, ModelDataPtr outModel) {
             }
 
             // 如果带顶点色 (OBJ 扩展: v x y z r g b)
+            bool hasCol = false;
+            QVector4D posColor(1.0f, 1.0f, 1.0f, 1.0f);
             if (tokens.size() >= 7) {
-                currentMesh.hasVertexColors = true;
+                bool okR = false, okG = false, okB = false;
+                float r = tokens[4].toFloat(&okR);
+                float g = tokens[5].toFloat(&okG);
+                float b = tokens[6].toFloat(&okB);
+                if (okR && okG && okB &&
+                    !std::isnan(r) && !std::isnan(g) && !std::isnan(b) &&
+                    !std::isinf(r) && !std::isinf(g) && !std::isinf(b)) {
+                    if (r > 1.0f || g > 1.0f || b > 1.0f) {
+                        r /= 255.0f;
+                        g /= 255.0f;
+                        b /= 255.0f;
+                    }
+                    r = std::clamp(r, 0.0f, 1.0f);
+                    g = std::clamp(g, 0.0f, 1.0f);
+                    b = std::clamp(b, 0.0f, 1.0f);
+                    posColor = QVector4D(r, g, b, 1.0f);
+                    hasCol = true;
+                }
             }
+            colors.push_back(posColor);
+            hasPosColor.push_back(hasCol);
         } else if (prefix == "vn" && tokens.size() >= 4) {
             bool okX = false, okY = false, okZ = false;
             float nx = tokens[1].toFloat(&okX);
@@ -887,9 +910,13 @@ bool ModelLoaderWorker::parseOBJ(const QString& path, ModelDataPtr outModel) {
                 QVector3D pos = positions[realPIdx];
                 QVector2D tex = (realTIdx >= 0 && realTIdx < texCoords.size()) ? texCoords[realTIdx] : QVector2D();
                 QVector3D norm = (realNIdx >= 0 && realNIdx < normals.size()) ? normals[realNIdx] : QVector3D();
+                QVector4D col = (realPIdx < colors.size()) ? colors[realPIdx] : QVector4D(1.0f, 1.0f, 1.0f, 1.0f);
+                if (realPIdx < hasPosColor.size() && hasPosColor[realPIdx]) {
+                    currentMesh.hasVertexColors = true;
+                }
 
                 uint32_t vIdx = static_cast<uint32_t>(currentMesh.vertices.size());
-                currentMesh.vertices.push_back(Vertex(pos, norm, tex));
+                currentMesh.vertices.push_back(Vertex(pos, norm, tex, col));
                 faceIndices.push_back(vIdx);
             }
 
@@ -926,7 +953,9 @@ bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
     bool hasColor = false;
     bool colorIsFloat = false;
     int xOffset = 0, yOffset = 4, zOffset = 8;
+    int xSize = 4, ySize = 4, zSize = 4;
     int rOffset = -1, gOffset = -1, bOffset = -1;
+    int rSize = 1, gSize = 1, bSize = 1;
     bool hasEndHeader = false;
 
     while (!file.atEnd()) {
@@ -939,8 +968,13 @@ bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
         if (tokens.isEmpty()) continue;
 
         if (tokens[0] == "format") {
-            if (tokens.size() > 1 && tokens[1] == "binary_little_endian") {
-                isBinaryLittleEndian = true;
+            if (tokens.size() > 1) {
+                if (tokens[1] == "binary_little_endian") {
+                    isBinaryLittleEndian = true;
+                } else if (tokens[1] == "binary_big_endian") {
+                    m_customErrorMessage = master_i18n::tr("暂不支持大端序二进制 PLY 文件 (binary_big_endian)。", "Big-endian binary PLY format (binary_big_endian) is not supported.");
+                    return false;
+                }
             }
         } else if (tokens[0] == "element") {
             if (tokens.size() >= 3) {
@@ -964,12 +998,12 @@ bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
                 else if (ptype == "int" || ptype == "uint" || ptype == "float" || ptype == "float32" || ptype == "int32" || ptype == "uint32") psize = 4;
                 else if (ptype == "double" || ptype == "float64") psize = 8;
 
-                if (pname == "x") xOffset = vertexByteSize;
-                else if (pname == "y") yOffset = vertexByteSize;
-                else if (pname == "z") zOffset = vertexByteSize;
-                else if (pname == "red" || pname == "r") { rOffset = vertexByteSize; hasColor = true; colorIsFloat = (psize >= 4); }
-                else if (pname == "green" || pname == "g") gOffset = vertexByteSize;
-                else if (pname == "blue" || pname == "b") bOffset = vertexByteSize;
+                if (pname == "x") { xOffset = vertexByteSize; xSize = psize; }
+                else if (pname == "y") { yOffset = vertexByteSize; ySize = psize; }
+                else if (pname == "z") { zOffset = vertexByteSize; zSize = psize; }
+                else if (pname == "red" || pname == "r") { rOffset = vertexByteSize; rSize = psize; hasColor = true; colorIsFloat = (psize >= 4); }
+                else if (pname == "green" || pname == "g") { gOffset = vertexByteSize; gSize = psize; }
+                else if (pname == "blue" || pname == "b") { bOffset = vertexByteSize; bSize = psize; }
 
                 vertexByteSize += psize;
             }
@@ -1008,6 +1042,22 @@ bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
         qint64 dataOffset = file.pos();
         bool mmapHandled = false;
 
+        auto readCoord = [](const char* ptr, int size) -> float {
+            if (size == 8) {
+                return static_cast<float>(*reinterpret_cast<const double*>(ptr));
+            }
+            return *reinterpret_cast<const float*>(ptr);
+        };
+        auto readColorChannel = [](const char* ptr, int size) -> float {
+            if (size == 8) {
+                return static_cast<float>(*reinterpret_cast<const double*>(ptr));
+            }
+            if (size >= 4) {
+                return *reinterpret_cast<const float*>(ptr);
+            }
+            return *reinterpret_cast<const uint8_t*>(ptr) / 255.0f;
+        };
+
         if (qEnvironmentVariableIntValue("3DMASTER_USE_MMAP") == 1) {
             uchar* mapped = file.map(0, file.size());
             if (mapped) {
@@ -1024,11 +1074,11 @@ bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
                     }
                     qint64 offset = static_cast<qint64>(i) * vertexByteSize;
                     if (offset + vertexByteSize > bufSize) break;
-                    if (offset + xOffset + 4 > bufSize || offset + yOffset + 4 > bufSize || offset + zOffset + 4 > bufSize) break;
+                    if (offset + xOffset + xSize > bufSize || offset + yOffset + ySize > bufSize || offset + zOffset + zSize > bufSize) break;
 
-                    float x = *reinterpret_cast<const float*>(vPtr + offset + xOffset);
-                    float y = *reinterpret_cast<const float*>(vPtr + offset + yOffset);
-                    float z = *reinterpret_cast<const float*>(vPtr + offset + zOffset);
+                    float x = readCoord(vPtr + offset + xOffset, xSize);
+                    float y = readCoord(vPtr + offset + yOffset, ySize);
+                    float z = readCoord(vPtr + offset + zOffset, zSize);
 
                     QVector3D pos(x, y, z);
                     if (!isValidCoord3(pos)) pos = QVector3D(0, 0, 0);
@@ -1036,10 +1086,10 @@ bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
                     Vertex v(pos);
                     if (hasColor && rOffset >= 0 && gOffset >= 0 && bOffset >= 0) {
                         if (colorIsFloat) {
-                            if (offset + rOffset + 4 <= bufSize && offset + gOffset + 4 <= bufSize && offset + bOffset + 4 <= bufSize) {
-                                float r = *reinterpret_cast<const float*>(vPtr + offset + rOffset);
-                                float g = *reinterpret_cast<const float*>(vPtr + offset + gOffset);
-                                float b = *reinterpret_cast<const float*>(vPtr + offset + bOffset);
+                            if (offset + rOffset + rSize <= bufSize && offset + gOffset + gSize <= bufSize && offset + bOffset + bSize <= bufSize) {
+                                float r = readColorChannel(vPtr + offset + rOffset, rSize);
+                                float g = readColorChannel(vPtr + offset + gOffset, gSize);
+                                float b = readColorChannel(vPtr + offset + bOffset, bSize);
                                 v.color = QVector4D(r, g, b, 1.0f);
                             }
                         } else {
@@ -1121,11 +1171,11 @@ bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
                 if (i % 20000 == 0 && isCancelled()) return false;
                 qint64 offset = static_cast<qint64>(i) * vertexByteSize;
                 if (offset + vertexByteSize > bufSize) break;
-                if (offset + xOffset + 4 > bufSize || offset + yOffset + 4 > bufSize || offset + zOffset + 4 > bufSize) break;
+                if (offset + xOffset + xSize > bufSize || offset + yOffset + ySize > bufSize || offset + zOffset + zSize > bufSize) break;
 
-                float x = *reinterpret_cast<const float*>(vPtr + offset + xOffset);
-                float y = *reinterpret_cast<const float*>(vPtr + offset + yOffset);
-                float z = *reinterpret_cast<const float*>(vPtr + offset + zOffset);
+                float x = readCoord(vPtr + offset + xOffset, xSize);
+                float y = readCoord(vPtr + offset + yOffset, ySize);
+                float z = readCoord(vPtr + offset + zOffset, zSize);
 
                 QVector3D pos(x, y, z);
                 if (!isValidCoord3(pos)) pos = QVector3D(0, 0, 0);
@@ -1133,10 +1183,10 @@ bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
                 Vertex v(pos);
                 if (hasColor && rOffset >= 0 && gOffset >= 0 && bOffset >= 0) {
                     if (colorIsFloat) {
-                        if (offset + rOffset + 4 <= bufSize && offset + gOffset + 4 <= bufSize && offset + bOffset + 4 <= bufSize) {
-                            float r = *reinterpret_cast<const float*>(vPtr + offset + rOffset);
-                            float g = *reinterpret_cast<const float*>(vPtr + offset + gOffset);
-                            float b = *reinterpret_cast<const float*>(vPtr + offset + bOffset);
+                        if (offset + rOffset + rSize <= bufSize && offset + gOffset + gSize <= bufSize && offset + bOffset + bSize <= bufSize) {
+                            float r = readColorChannel(vPtr + offset + rOffset, rSize);
+                            float g = readColorChannel(vPtr + offset + gOffset, gSize);
+                            float b = readColorChannel(vPtr + offset + bOffset, bSize);
                             v.color = QVector4D(r, g, b, 1.0f);
                         }
                     } else {
@@ -2188,13 +2238,14 @@ bool ModelLoaderWorker::parseGLTF(const QString& path, ModelDataPtr outModel) {
         DEGLTF_Provider provider(aNode);
         TopoDS_Shape shape;
 
+        occ::handle<OcctCancelIndicator> gltfCancelIndicator = new OcctCancelIndicator(m_cancelRequested);
         QByteArray utf8Path = safePath.toUtf8();
-        bool ok = provider.Read(TCollection_AsciiString(utf8Path.constData()), shape);
+        bool ok = provider.Read(TCollection_AsciiString(utf8Path.constData()), shape, gltfCancelIndicator->Start());
         if (!ok || shape.IsNull()) {
             if (isCancelled()) return false;
             // 回退使用原始路径重试
             utf8Path = path.toUtf8();
-            ok = provider.Read(TCollection_AsciiString(utf8Path.constData()), shape);
+            ok = provider.Read(TCollection_AsciiString(utf8Path.constData()), shape, gltfCancelIndicator->Start());
         }
         if (!ok || shape.IsNull()) {
             traceWorkerLog("parseGLTF: provider.Read failed or shape is null!");
