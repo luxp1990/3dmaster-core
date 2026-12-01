@@ -405,7 +405,7 @@ void MasterWidget::initShaders() {
         varying vec4 vColor;
         void main() {
             vWorldPos = (uModel * vec4(aPos, 1.0)).xyz;
-            vNorm = mat3(uModel) * aNorm;
+            vNorm = mat3(uModel[0].xyz, uModel[1].xyz, uModel[2].xyz) * aNorm;
             vColor = aCol;
             gl_Position = uMVP * vec4(aPos, 1.0);
         }
