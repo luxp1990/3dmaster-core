@@ -376,6 +376,17 @@ void MasterWidget::initializeGL() {
                   .arg(QLatin1String(profileStr))
                   .arg(actualFmt.samples()));
 
+    if (actualFmt.majorVersion() < 2 || !QOpenGLShaderProgram::hasOpenGLShaderPrograms()) {
+        m_program.reset();
+        m_lineProgram.reset();
+        m_shadersValid = false;
+        m_hasShaderError = true;
+        setErrorMessage(master_i18n::tr("OpenGL 版本过低，无法运行 3D 预览（需要 OpenGL 2.0 或更高版本），请更新显卡驱动",
+                                      "OpenGL version is too old to run the 3D preview (OpenGL 2.0 or newer required). Please update your graphics driver."));
+        renderLog("Shader mode: unavailable (OpenGL below 2.0 or shader programs unsupported)");
+        return;
+    }
+
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
     // CAD 模型多包含单面片薄壳结构，关闭单面剔除以保证正反面均清晰可见
@@ -658,40 +669,34 @@ void MasterWidget::initShaders() {
         return false;
     };
 
-    // 进程内静态缓存：按上下文 profile 记住上次成功的着色器模式（及双模式均失败状态），避免重复试错编译
-    struct ShaderModeCacheEntry {
-        bool bothFailed = false;
-        ShaderMode mode = ShaderMode::Legacy;
-    };
+    // 进程内静态缓存：仅记住上次实际链接成功的着色器模式（按完整上下文与渲染器键），避免重复试错编译
     static QMutex s_shaderCacheMutex;
-    static QMap<int, ShaderModeCacheEntry> s_shaderModeCache;
+    static QMap<QString, ShaderMode> s_shaderModeCache;
 
-    const QSurfaceFormat::OpenGLContextProfile profile = format().profile();
-    const int profileKey = static_cast<int>(profile);
+    const QSurfaceFormat fmt = format();
+    const QSurfaceFormat::OpenGLContextProfile profile = fmt.profile();
+    const GLubyte* rendererBytes = glGetString(GL_RENDERER);
+    const QString rendererStr = rendererBytes ? QString::fromUtf8(reinterpret_cast<const char*>(rendererBytes)) : QString("null");
+    const QString cacheKey = QString("%1|%2.%3|%4|%5")
+                                 .arg(static_cast<int>(fmt.renderableType()))
+                                 .arg(fmt.majorVersion())
+                                 .arg(fmt.minorVersion())
+                                 .arg(static_cast<int>(profile))
+                                 .arg(rendererStr);
 
     bool hasCached = false;
-    ShaderModeCacheEntry cachedEntry;
+    ShaderMode cachedMode = ShaderMode::Legacy;
     {
         QMutexLocker locker(&s_shaderCacheMutex);
-        if (s_shaderModeCache.contains(profileKey)) {
+        if (s_shaderModeCache.contains(cacheKey)) {
             hasCached = true;
-            cachedEntry = s_shaderModeCache.value(profileKey);
+            cachedMode = s_shaderModeCache.value(cacheKey);
         }
-    }
-
-    if (hasCached && cachedEntry.bothFailed) {
-        renderLog("Shader mode: unavailable (cached failure for current profile)");
-        m_program.reset();
-        m_lineProgram.reset();
-        m_shadersValid = false;
-        m_hasShaderError = true;
-        setErrorMessage(master_i18n::tr("OpenGL 着色器编译或链接失败，请检查显卡驱动环境", "OpenGL shader compilation/linking failed. Please check your graphics driver."));
-        return;
     }
 
     ShaderMode primaryMode = (profile == QSurfaceFormat::CoreProfile) ? ShaderMode::Core330 : ShaderMode::Legacy;
     if (hasCached) {
-        primaryMode = cachedEntry.mode;
+        primaryMode = cachedMode;
     }
     ShaderMode fallbackMode = (primaryMode == ShaderMode::Legacy) ? ShaderMode::Core330 : ShaderMode::Legacy;
 
@@ -705,13 +710,9 @@ void MasterWidget::initShaders() {
         activeMode = fallbackMode;
     }
 
-    {
+    if (ok) {
         QMutexLocker locker(&s_shaderCacheMutex);
-        if (ok) {
-            s_shaderModeCache[profileKey] = { false, activeMode };
-        } else {
-            s_shaderModeCache[profileKey] = { true, primaryMode };
-        }
+        s_shaderModeCache[cacheKey] = activeMode;
     }
 
     m_shadersValid = ok;
@@ -1007,7 +1008,10 @@ void MasterWidget::updateBatchedEdgeBuffer() {
         m_batchedEdgeIbo->create();
     }
 
-    m_batchedEdgeVao->bind();
+    const bool useVao = m_batchedEdgeVao && m_batchedEdgeVao->isCreated();
+    if (useVao) {
+        m_batchedEdgeVao->bind();
+    }
     m_batchedEdgeVbo->bind();
     m_batchedEdgeVbo->allocate(batchedVerts.constData(), batchedVerts.size() * sizeof(Vertex));
     m_batchedEdgeIbo->bind();
@@ -1025,7 +1029,12 @@ void MasterWidget::updateBatchedEdgeBuffer() {
             m_lineProgram->setAttributeBuffer(colAttr, GL_FLOAT, offsetof(Vertex, color), 4, sizeof(Vertex));
         }
     }
-    m_batchedEdgeVao->release();
+    if (useVao) {
+        m_batchedEdgeVao->release();
+    } else {
+        m_batchedEdgeVbo->release();
+        m_batchedEdgeIbo->release();
+    }
 }
 
 
@@ -1237,7 +1246,8 @@ void MasterWidget::paintGL() {
         updateBatchedEdgeBuffer();
     }
 
-    if (m_lineProgram && m_showFeatureEdges && m_batchedEdgeIndexCount > 0 && m_batchedEdgeVao) {
+    if (m_lineProgram && m_showFeatureEdges && m_batchedEdgeIndexCount > 0 &&
+        ((m_batchedEdgeVao && m_batchedEdgeVao->isCreated()) || (m_batchedEdgeVbo && m_batchedEdgeIbo))) {
         m_lineProgram->bind();
         m_lineProgram->setUniformValue("uMVP", mvp);
         m_lineProgram->setUniformValue("uModel", modelMatrix);
@@ -1245,10 +1255,32 @@ void MasterWidget::paintGL() {
         m_lineProgram->setUniformValue("uSectionPlane", sectionPlane);
         m_lineProgram->setUniformValue("uLineColor", QVector4D(1.0f, 1.0f, 1.0f, 1.0f));
 
-        m_batchedEdgeVao->bind();
-        glLineWidth(1.5f);
-        glDrawElements(GL_LINES, m_batchedEdgeIndexCount, GL_UNSIGNED_INT, nullptr);
-        m_batchedEdgeVao->release();
+        if (m_batchedEdgeVao && m_batchedEdgeVao->isCreated()) {
+            m_batchedEdgeVao->bind();
+            glLineWidth(1.5f);
+            glDrawElements(GL_LINES, m_batchedEdgeIndexCount, GL_UNSIGNED_INT, nullptr);
+            m_batchedEdgeVao->release();
+        } else {
+            if (m_batchedEdgeVbo) m_batchedEdgeVbo->bind();
+            if (m_batchedEdgeIbo) m_batchedEdgeIbo->bind();
+
+            int posAttr = m_lineProgram->attributeLocation("aPos");
+            if (posAttr >= 0) {
+                m_lineProgram->enableAttributeArray(posAttr);
+                m_lineProgram->setAttributeBuffer(posAttr, GL_FLOAT, offsetof(Vertex, position), 3, sizeof(Vertex));
+            }
+            int colAttr = m_lineProgram->attributeLocation("aCol");
+            if (colAttr >= 0) {
+                m_lineProgram->enableAttributeArray(colAttr);
+                m_lineProgram->setAttributeBuffer(colAttr, GL_FLOAT, offsetof(Vertex, color), 4, sizeof(Vertex));
+            }
+
+            glLineWidth(1.5f);
+            glDrawElements(GL_LINES, m_batchedEdgeIndexCount, GL_UNSIGNED_INT, nullptr);
+
+            if (m_batchedEdgeVbo) m_batchedEdgeVbo->release();
+            if (m_batchedEdgeIbo) m_batchedEdgeIbo->release();
+        }
 
         m_lineProgram->release();
     }
@@ -1277,8 +1309,24 @@ void MasterWidget::paintEvent(QPaintEvent* event) {
         drawBoundingBoxDimensions(painter);
     }
 
+    if (isValid() && m_contextFailureLogged) {
+        m_contextFailureLogged = false;
+    }
+
     if (m_isLoading && (!m_model || m_model->meshes.isEmpty())) {
         drawLoadingSpinner(painter);
+    } else if (!isValid()) {
+        if (!m_contextFailureLogged) {
+            m_contextFailureLogged = true;
+            renderLog("GL context invalid: failed to create OpenGL context");
+        }
+        static const QString contextErrMsg = master_i18n::tr(
+            "无法创建 OpenGL 渲染上下文，请检查显卡驱动或显示环境",
+            "Failed to create the OpenGL rendering context. Please check your graphics driver or display environment.");
+        const QString previousMessage = m_errorMessage;
+        m_errorMessage = contextErrMsg;
+        drawErrorMessage(painter);
+        m_errorMessage = previousMessage;
     } else if (!m_errorMessage.isEmpty() && (!m_model || m_model->meshes.isEmpty() || !m_shadersValid)) {
         drawErrorMessage(painter);
     }

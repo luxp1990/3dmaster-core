@@ -198,6 +198,7 @@ private:
     bool m_isLoading = false;
     bool m_shadersValid = false;
     bool m_hasShaderError = false;
+    bool m_contextFailureLogged = false;
     QString m_loadingStatus;
     QString m_errorMessage;
     float m_spinnerAngle = 0.0f;
