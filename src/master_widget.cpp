@@ -5,8 +5,24 @@
 #include <QKeyEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QSurfaceFormat>
+#include <QTextStream>
 #include <cmath>
 #include <unordered_set>
+
+static void renderLog(const QString& msg) {
+    QFile f(QDir::tempPath() + "/3dmaster.log");
+    if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+        QTextStream out(&f);
+        out << QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss.zzz")
+            << " [Render] " << msg << "\n";
+    }
+}
 
 MasterWidget::MasterWidget(QWidget* parent)
     : QOpenGLWidget(parent) {
@@ -15,6 +31,12 @@ MasterWidget::MasterWidget(QWidget* parent)
     // 启用 4x MSAA 多重采样抗锯齿 (以实例级 setFormat 配置，严格遵守 Guest DLL 契约)
     QSurfaceFormat fmt = format();
     fmt.setSamples(4);
+    // 必须显式请求 3.3 + CompatibilityProfile + DeprecatedFunctions：
+    // 1) Qt WGL 后端在请求版本 < 3.2 时会忽略 setProfile（默认 2.0 请求可能被驱动升为 Core Profile）；
+    // 2) 版本 >= 3.0 若未设 DeprecatedFunctions，Qt 会附加 forward-compatible 标记，导致老式 GLSL 依然失败
+    fmt.setVersion(3, 3);
+    fmt.setProfile(QSurfaceFormat::CompatibilityProfile);
+    fmt.setOption(QSurfaceFormat::DeprecatedFunctions);
     setFormat(fmt);
 
     m_animTimer = new QTimer(this);
@@ -95,7 +117,9 @@ void MasterWidget::setLoading(bool loading, const QString& status) {
     m_isLoading = loading;
     m_loadingStatus = status;
     if (m_isLoading) {
-        m_errorMessage.clear();
+        if (!m_hasShaderError) {
+            m_errorMessage.clear();
+        }
         if (!m_animTimer->isActive()) m_animTimer->start(16); // 60 FPS 平滑动画
     } else {
         m_animTimer->stop();
@@ -112,7 +136,9 @@ void MasterWidget::setErrorMessage(const QString& msg) {
 
 void MasterWidget::setModel(ModelDataPtr model) {
     m_model = model;
-    m_errorMessage.clear();
+    if (!m_hasShaderError) {
+        m_errorMessage.clear();
+    }
     m_isLoading = false;
     m_loadingStatus.clear();
     if (m_animTimer && m_animTimer->isActive()) {
@@ -331,6 +357,25 @@ void MasterWidget::switchCamera(CameraPreset preset) {
 void MasterWidget::initializeGL() {
     initializeOpenGLFunctions();
 
+    auto glStr = [](const GLubyte* s) -> QString {
+        return s ? QString::fromUtf8(reinterpret_cast<const char*>(s)) : QString("null");
+    };
+    const QSurfaceFormat actualFmt = format();
+    const char* profileStr = "NoProfile";
+    if (actualFmt.profile() == QSurfaceFormat::CoreProfile) {
+        profileStr = "Core";
+    } else if (actualFmt.profile() == QSurfaceFormat::CompatibilityProfile) {
+        profileStr = "Compatibility";
+    }
+    renderLog(QString("GL initialized: vendor=%1, renderer=%2, version=%3, format=%4.%5 %6 samples=%7")
+                  .arg(glStr(glGetString(GL_VENDOR)))
+                  .arg(glStr(glGetString(GL_RENDERER)))
+                  .arg(glStr(glGetString(GL_VERSION)))
+                  .arg(actualFmt.majorVersion())
+                  .arg(actualFmt.minorVersion())
+                  .arg(QLatin1String(profileStr))
+                  .arg(actualFmt.samples()));
+
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
     // CAD 模型多包含单面片薄壳结构，关闭单面剔除以保证正反面均清晰可见
@@ -347,9 +392,9 @@ void MasterWidget::initializeGL() {
 }
 
 void MasterWidget::initShaders() {
+    // 老式 GLSL 着色器 (Compatibility / NoProfile 首选)
     // 主色彩材质着色器 (双光源 + Blinn-Phong 镜面高光反射模型 + 动态轴向剖切截断)
-    m_program = std::make_unique<QOpenGLShaderProgram>();
-    const char* vShader = R"(
+    const char* vShaderLegacy = R"(
         attribute vec3 aPos;
         attribute vec3 aNorm;
         attribute vec4 aCol;
@@ -365,7 +410,7 @@ void MasterWidget::initShaders() {
             gl_Position = uMVP * vec4(aPos, 1.0);
         }
     )";
-    const char* fShader = R"(
+    const char* fShaderLegacy = R"(
         varying vec3 vWorldPos;
         varying vec3 vNorm;
         varying vec4 vColor;
@@ -435,16 +480,9 @@ void MasterWidget::initShaders() {
             gl_FragColor = vec4(clamp(ambient + diffuse + specular, 0.0, 1.0), 1.0);
         }
     )";
-    bool ok1 = m_program->addShaderFromSourceCode(QOpenGLShader::Vertex, vShader) &&
-               m_program->addShaderFromSourceCode(QOpenGLShader::Fragment, fShader) &&
-               m_program->link();
-    if (!ok1) {
-        qCritical() << "[MasterWidget] Main shader program link FAILED:" << m_program->log();
-    }
 
     // 辅助网格、线框与 CAD 特征硬轮廓线着色器
-    m_lineProgram = std::make_unique<QOpenGLShaderProgram>();
-    const char* lineVShader = R"(
+    const char* lineVShaderLegacy = R"(
         attribute vec3 aPos;
         attribute vec4 aCol;
         uniform mat4 uMVP;
@@ -457,7 +495,7 @@ void MasterWidget::initShaders() {
             gl_Position = uMVP * vec4(aPos, 1.0);
         }
     )";
-    const char* lineFShader = R"(
+    const char* lineFShaderLegacy = R"(
         varying vec3 vWorldPos;
         varying vec4 vColor;
         uniform vec4 uLineColor;
@@ -470,15 +508,220 @@ void MasterWidget::initShaders() {
             gl_FragColor = vColor * uLineColor;
         }
     )";
-    bool ok2 = m_lineProgram->addShaderFromSourceCode(QOpenGLShader::Vertex, lineVShader) &&
-               m_lineProgram->addShaderFromSourceCode(QOpenGLShader::Fragment, lineFShader) &&
-               m_lineProgram->link();
-    if (!ok2) {
-        qCritical() << "[MasterWidget] Line shader program link FAILED:" << m_lineProgram->log();
+
+    // #version 330 core 回退着色器 (Core Profile 首选，或老式 GLSL 失败时兜底)
+    const char* vShaderCore330 = R"(#version 330 core
+        in vec3 aPos;
+        in vec3 aNorm;
+        in vec4 aCol;
+        uniform mat4 uMVP;
+        uniform mat4 uModel;
+        out vec3 vWorldPos;
+        out vec3 vNorm;
+        out vec4 vColor;
+        void main() {
+            vWorldPos = (uModel * vec4(aPos, 1.0)).xyz;
+            vNorm = mat3(uModel) * aNorm;
+            vColor = aCol;
+            gl_Position = uMVP * vec4(aPos, 1.0);
+        }
+    )";
+    const char* fShaderCore330 = R"(#version 330 core
+        in vec3 vWorldPos;
+        in vec3 vNorm;
+        in vec4 vColor;
+        uniform vec3 uDiffuseColor;
+        uniform vec3 uViewPos;
+        uniform int uShadingMode; // 0: 材质色, 1: 顶点色, 2: 纯白模, 3: 法线
+        uniform int uHasVertexColor; // 1: 当前网格包含顶点属性色彩
+        uniform int uSectionEnabled;
+        uniform vec4 uSectionPlane; // 点乘法: dot(vWorldPos, uSectionPlane.xyz) + uSectionPlane.w > 0.0 则裁剪
+        out vec4 fragColor;
+
+        void main() {
+            // 动态轴向剖切深度剔除 (Section View Discard)
+            if (uSectionEnabled == 1 && (dot(vWorldPos, uSectionPlane.xyz) + uSectionPlane.w > 0.0)) {
+                discard;
+            }
+
+            vec3 viewDir = normalize(uViewPos - vWorldPos);
+            vec3 norm = normalize(vNorm);
+            if (length(norm) < 0.1) norm = vec3(0.0, 1.0, 0.0);
+            // 视线自适应双面法线：杜绝 gl_FrontFacing 在缝隙三角形/复杂拓扑微表面上的光栅化抖动与跳变
+            if (dot(norm, viewDir) < 0.0) {
+                norm = -norm;
+            }
+
+            if (uShadingMode == 3) {
+                fragColor = vec4(norm * 0.5 + 0.5, 1.0); // 法线直接可视化
+                return;
+            }
+
+            // 三点工业摄影照明系统 (Key + Fill + Rim)
+            vec3 keyLightDir = normalize(vec3(0.50, 0.80, 0.60));
+            vec3 fillLightDir = normalize(vec3(-0.50, -0.30, -0.40));
+            vec3 rimLightDir = normalize(vec3(0.0, 0.60, -0.80));
+
+            float keyDiff = max(dot(norm, keyLightDir), 0.0);
+            float fillDiff = max(dot(norm, fillLightDir), 0.0);
+            float rimDiff = max(dot(norm, rimLightDir), 0.0);
+
+            float spec = 0.0;
+            if (keyDiff > 0.0) {
+                vec3 halfVector = normalize(keyLightDir + viewDir);
+                float NdotH = max(dot(norm, halfVector), 0.0);
+                spec = pow(NdotH, 32.0) * 0.35;
+            }
+
+            vec3 baseCol = uDiffuseColor;
+            if (uShadingMode == 1 || (uShadingMode == 0 && uHasVertexColor == 1)) {
+                baseCol = vColor.rgb;
+            } else if (uShadingMode == 2) {
+                baseCol = vec3(0.92, 0.92, 0.92); // 纯白结构模
+            }
+
+            if (uSectionEnabled == 1 && !gl_FrontFacing) {
+                baseCol = vec3(0.88, 0.42, 0.28); // 工业剖切截面铜橙警示色
+            }
+
+            vec3 ambient = 0.30 * baseCol;
+            vec3 diffuse = (keyDiff * 0.55 + fillDiff * 0.25 + rimDiff * 0.12) * baseCol;
+            vec3 specular = vec3(spec);
+            fragColor = vec4(clamp(ambient + diffuse + specular, 0.0, 1.0), 1.0);
+        }
+    )";
+
+    const char* lineVShaderCore330 = R"(#version 330 core
+        in vec3 aPos;
+        in vec4 aCol;
+        uniform mat4 uMVP;
+        uniform mat4 uModel;
+        out vec3 vWorldPos;
+        out vec4 vColor;
+        void main() {
+            vWorldPos = (uModel * vec4(aPos, 1.0)).xyz;
+            vColor = aCol;
+            gl_Position = uMVP * vec4(aPos, 1.0);
+        }
+    )";
+    const char* lineFShaderCore330 = R"(#version 330 core
+        in vec3 vWorldPos;
+        in vec4 vColor;
+        uniform vec4 uLineColor;
+        uniform int uSectionEnabled;
+        uniform vec4 uSectionPlane;
+        out vec4 fragColor;
+        void main() {
+            if (uSectionEnabled == 1 && (dot(vWorldPos, uSectionPlane.xyz) + uSectionPlane.w > 0.0)) {
+                discard;
+            }
+            fragColor = vColor * uLineColor;
+        }
+    )";
+
+    enum class ShaderMode { Legacy, Core330 };
+    auto modeName = [](ShaderMode m) -> const char* {
+        return m == ShaderMode::Core330 ? "Core330" : "Legacy";
+    };
+
+    auto compileMode = [&](ShaderMode mode) -> bool {
+        const char* vs = (mode == ShaderMode::Core330) ? vShaderCore330 : vShaderLegacy;
+        const char* fs = (mode == ShaderMode::Core330) ? fShaderCore330 : fShaderLegacy;
+        const char* lvs = (mode == ShaderMode::Core330) ? lineVShaderCore330 : lineVShaderLegacy;
+        const char* lfs = (mode == ShaderMode::Core330) ? lineFShaderCore330 : lineFShaderLegacy;
+
+        auto prog = std::make_unique<QOpenGLShaderProgram>();
+        bool ok1 = prog->addShaderFromSourceCode(QOpenGLShader::Vertex, vs) &&
+                   prog->addShaderFromSourceCode(QOpenGLShader::Fragment, fs) &&
+                   prog->link();
+        if (!ok1) {
+            qCritical() << "[MasterWidget] Main shader program link FAILED (" << modeName(mode) << "):" << prog->log();
+            renderLog(QString("Main shader program link FAILED (%1): %2")
+                          .arg(QLatin1String(modeName(mode)), prog->log()));
+        }
+
+        auto lineProg = std::make_unique<QOpenGLShaderProgram>();
+        bool ok2 = lineProg->addShaderFromSourceCode(QOpenGLShader::Vertex, lvs) &&
+                   lineProg->addShaderFromSourceCode(QOpenGLShader::Fragment, lfs) &&
+                   lineProg->link();
+        if (!ok2) {
+            qCritical() << "[MasterWidget] Line shader program link FAILED (" << modeName(mode) << "):" << lineProg->log();
+            renderLog(QString("Line shader program link FAILED (%1): %2")
+                          .arg(QLatin1String(modeName(mode)), lineProg->log()));
+        }
+
+        if (ok1 && ok2) {
+            m_program = std::move(prog);
+            m_lineProgram = std::move(lineProg);
+            return true;
+        }
+        return false;
+    };
+
+    // 进程内静态缓存：按上下文 profile 记住上次成功的着色器模式（及双模式均失败状态），避免重复试错编译
+    struct ShaderModeCacheEntry {
+        bool bothFailed = false;
+        ShaderMode mode = ShaderMode::Legacy;
+    };
+    static QMutex s_shaderCacheMutex;
+    static QMap<int, ShaderModeCacheEntry> s_shaderModeCache;
+
+    const QSurfaceFormat::OpenGLContextProfile profile = format().profile();
+    const int profileKey = static_cast<int>(profile);
+
+    bool hasCached = false;
+    ShaderModeCacheEntry cachedEntry;
+    {
+        QMutexLocker locker(&s_shaderCacheMutex);
+        if (s_shaderModeCache.contains(profileKey)) {
+            hasCached = true;
+            cachedEntry = s_shaderModeCache.value(profileKey);
+        }
     }
 
-    m_shadersValid = (ok1 && ok2);
-    if (!m_shadersValid) {
+    if (hasCached && cachedEntry.bothFailed) {
+        renderLog("Shader mode: unavailable (cached failure for current profile)");
+        m_program.reset();
+        m_lineProgram.reset();
+        m_shadersValid = false;
+        m_hasShaderError = true;
+        setErrorMessage(master_i18n::tr("OpenGL 着色器编译或链接失败，请检查显卡驱动环境", "OpenGL shader compilation/linking failed. Please check your graphics driver."));
+        return;
+    }
+
+    ShaderMode primaryMode = (profile == QSurfaceFormat::CoreProfile) ? ShaderMode::Core330 : ShaderMode::Legacy;
+    if (hasCached) {
+        primaryMode = cachedEntry.mode;
+    }
+    ShaderMode fallbackMode = (primaryMode == ShaderMode::Legacy) ? ShaderMode::Core330 : ShaderMode::Legacy;
+
+    bool ok = false;
+    ShaderMode activeMode = primaryMode;
+    if (compileMode(primaryMode)) {
+        ok = true;
+        activeMode = primaryMode;
+    } else if (compileMode(fallbackMode)) {
+        ok = true;
+        activeMode = fallbackMode;
+    }
+
+    {
+        QMutexLocker locker(&s_shaderCacheMutex);
+        if (ok) {
+            s_shaderModeCache[profileKey] = { false, activeMode };
+        } else {
+            s_shaderModeCache[profileKey] = { true, primaryMode };
+        }
+    }
+
+    m_shadersValid = ok;
+    if (m_shadersValid) {
+        m_hasShaderError = false;
+        renderLog(QString("Shader mode: %1").arg(QLatin1String(modeName(activeMode))));
+    } else {
+        m_program.reset();
+        m_lineProgram.reset();
+        m_hasShaderError = true;
         setErrorMessage(master_i18n::tr("OpenGL 着色器编译或链接失败，请检查显卡驱动环境", "OpenGL shader compilation/linking failed. Please check your graphics driver."));
     }
 }
@@ -1036,7 +1279,7 @@ void MasterWidget::paintEvent(QPaintEvent* event) {
 
     if (m_isLoading && (!m_model || m_model->meshes.isEmpty())) {
         drawLoadingSpinner(painter);
-    } else if (!m_errorMessage.isEmpty() && (!m_model || m_model->meshes.isEmpty())) {
+    } else if (!m_errorMessage.isEmpty() && (!m_model || m_model->meshes.isEmpty() || !m_shadersValid)) {
         drawErrorMessage(painter);
     }
 }
