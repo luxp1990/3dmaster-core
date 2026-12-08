@@ -20,7 +20,9 @@
 ```text
 3dmaster-core/
 ├── CMakeLists.txt                  # 定义静态库目标 3dmaster_core
+├── LICENSE                         # MIT 正文，其后附有 OCCT 说明
 ├── README.md
+├── THIRD_PARTY_NOTICES.md          # 第三方组件清单草稿（非正式法律意见）
 ├── include/
 │   ├── i18n.h                      # 中英双语运行时切换（支持可选宿主 QSettings 读取）
 │   ├── model_data.h                # 网格、原型实例与包围盒数据结构
@@ -34,17 +36,24 @@
 ```
 
 ### 宿主项目集成方式
-两个插件仓库通过 Git Submodule 将本仓库固定在各自仓库根目录的 `core/` 路径下，并检出到对应的发布 Tag（Release Tag）：
+两个插件仓库通过 Git Submodule 将本仓库固定在各自仓库根目录的 `core/` 路径下，并检出到与宿主插件版本对齐的本仓 tag：
 
 ```bash
 git submodule add https://github.com/luxp1990/3dmaster-core.git core
-git -C core checkout vX.Y.Z
+# 当前最新配套 tag 为 v1.2.6
+git -C core checkout v1.2.6
 ```
 
 在宿主 `CMakeLists.txt` 中通过 `add_subdirectory(.../core ...)` 引入并链接 `3dmaster_core`（支持传入 `OCCT_DIR` / `OCCT_INCLUDE_DIR` 或开启 `3DMASTER_CORE_DISABLE_OCCT`）。
 
 ### 版本号规则
-- **锁定同步版本（Lockstep Versioning）**：`3dmaster-core` 的发布 Tag 版本号与 `3dmaster-seer`、`3dmaster-quicklook` 的插件版本号严格保持一致（例如核心发布 `v2.1.0` 对应两个插件的 `v2.1.0`）。
+- **锁定同步版本（Lockstep Versioning）**：宿主插件版本与本仓 tag 对齐；当前最新为 **v1.2.6**（`268020bce179e8ff3870f7e9da8b43105fcb3bdb`，即 `3dmaster-seer` v1.2.6 与 `3dmaster-quicklook` v1.2.6 的 `core/` 子模块）。请检出本仓已经存在、且与所用宿主版本相同的 tag。
+- 本仓已有 tag：`v1.2.0`、`v1.2.1`、`v1.2.6`。宿主 `v1.2.2` 与 `v1.2.1` 指向同一提交。宿主 `v1.2.3`–`v1.2.5` 在本仓没有同名 tag，`git checkout` 这些名字会失败。
+
+### 许可证
+本仓库源码按根目录 [LICENSE](LICENSE) 前半的 **MIT** 正文授权。同一文件在 MIT 正文之后说明本项目使用 Open CASCADE Technology (OCCT)，并给出 [OCCT 许可页面](https://dev.opencascade.org/resources/licensing)（文件中写的是 GNU LGPL 2.1 及附加例外）。第三方组件索引草稿见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，该文件不是法律意见。
+
+`LICENSE` 在 MIT 正文后还附有 OCCT 说明，GitHub 的许可证识别可能把本仓库显示为 **Other**（SPDX `NOASSERTION`）。以 `LICENSE` 文件为准。
 
 ---
 
@@ -61,7 +70,9 @@ git -C core checkout vX.Y.Z
 ```text
 3dmaster-core/
 ├── CMakeLists.txt                  # Defines static library target 3dmaster_core
+├── LICENSE                         # MIT text, followed by an OCCT notice
 ├── README.md
+├── THIRD_PARTY_NOTICES.md          # Draft third-party inventory (not a legal opinion)
 ├── include/
 │   ├── i18n.h                      # Bilingual (zh/en) runtime i18n with optional host QSettings
 │   ├── model_data.h                # Mesh, prototype-instance, and bounds data structures
@@ -75,14 +86,21 @@ git -C core checkout vX.Y.Z
 ```
 
 ### Consuming as a Submodule
-Each plugin repository pins `3dmaster-core` as a Git submodule at repo-root `core/` checked out to an exact release tag:
+Each plugin repository pins `3dmaster-core` as a Git submodule at repo-root `core/`, checked out to the tag that matches the host plugin version:
 
 ```bash
 git submodule add https://github.com/luxp1990/3dmaster-core.git core
-git -C core checkout vX.Y.Z
+# Current latest lockstep tag is v1.2.6
+git -C core checkout v1.2.6
 ```
 
 The shell `CMakeLists.txt` adds `core/` via `add_subdirectory(...)` and links `3dmaster_core` (reusing the shell's `Qt6` and `OCCT_DIR` / `OCCT_INCLUDE_DIR` configuration, or `3DMASTER_CORE_DISABLE_OCCT=ON` for mesh-only test builds).
 
 ### Versioning Rule
-- **Lockstep Versioning**: `3dmaster-core` version tags always match the lockstep release version of `3dmaster-seer` and `3dmaster-quicklook` (e.g., `v2.1.0` in `3dmaster-core` corresponds to `v2.1.0` in both plugins).
+- **Lockstep Versioning**: host plugin versions align with this repository’s tags; the current latest is **v1.2.6** (`268020bce179e8ff3870f7e9da8b43105fcb3bdb`, the `core/` submodule of `3dmaster-seer` v1.2.6 and `3dmaster-quicklook` v1.2.6). Check out a tag that exists here and matches the host release you are building.
+- Tags in this repository today: `v1.2.0`, `v1.2.1`, and `v1.2.6`. Host `v1.2.2` points at the same commit as `v1.2.1`. Host `v1.2.3`–`v1.2.5` have no matching tag here, so `git checkout` of those names fails.
+
+### License
+Source in this repository is under the **MIT** text at the top of [LICENSE](LICENSE). The same file then states that the project uses Open CASCADE Technology (OCCT) and links to the [OCCT licensing page](https://dev.opencascade.org/resources/licensing) (the file names GNU LGPL 2.1 with an additional exception). A draft index of third-party components is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). That file is not a legal opinion.
+
+`LICENSE` appends an OCCT notice after the MIT text, so GitHub’s license detector may show this repository as **Other** (SPDX `NOASSERTION`). The `LICENSE` file is the statement to read.
