@@ -794,8 +794,11 @@ bool ModelLoaderWorker::parseOBJ(const QString& path, ModelDataPtr outModel) {
             emit sigProgress(40, master_i18n::tr("已解析 %1 行 OBJ 几何数据...", "Parsed %1 lines of OBJ geometry...").arg(lineCounter));
         }
 
-        QString line = in.readLine().trimmed();
-        if (line.isEmpty() || line.startsWith('#')) continue;
+        QString line = in.readLine();
+        const qsizetype comment = line.indexOf('#');
+        if (comment >= 0) line.truncate(comment);
+        line = line.simplified(); // OBJ fields may be separated by tabs as well as spaces.
+        if (line.isEmpty()) continue;
 
         QStringList tokens = line.split(' ', Qt::SkipEmptyParts);
         if (tokens.isEmpty()) continue;
@@ -882,7 +885,8 @@ bool ModelLoaderWorker::parseOBJ(const QString& path, ModelDataPtr outModel) {
             currentMesh.name = tokens[1];
         } else if (prefix == "f" && tokens.size() >= 4) {
             // 解析面索引，严格防御越界与负数相对索引
-            QVector<uint32_t> faceIndices;
+            const qsizetype firstVertex = currentMesh.vertices.size();
+            const bool previousHasColors = currentMesh.hasVertexColors;
             bool faceValid = true;
 
             for (int i = 1; i < tokens.size(); ++i) {
@@ -915,18 +919,19 @@ bool ModelLoaderWorker::parseOBJ(const QString& path, ModelDataPtr outModel) {
                     currentMesh.hasVertexColors = true;
                 }
 
-                uint32_t vIdx = static_cast<uint32_t>(currentMesh.vertices.size());
                 currentMesh.vertices.push_back(Vertex(pos, norm, tex, col));
-                faceIndices.push_back(vIdx);
             }
 
-            if (faceValid && faceIndices.size() >= 3) {
-                // 多边形三角化 (Fan 三角剖分)
-                for (int t = 1; t + 1 < faceIndices.size(); ++t) {
-                    currentMesh.indices.push_back(faceIndices[0]);
-                    currentMesh.indices.push_back(faceIndices[t]);
-                    currentMesh.indices.push_back(faceIndices[t + 1]);
-                }
+            if (!faceValid) {
+                currentMesh.vertices.resize(firstVertex);
+                currentMesh.hasVertexColors = previousHasColors;
+                continue;
+            }
+            // Add a triangle fan only after all face references have been accepted.
+            for (qsizetype t = firstVertex + 1; t + 1 < currentMesh.vertices.size(); ++t) {
+                currentMesh.indices.push_back(static_cast<uint32_t>(firstVertex));
+                currentMesh.indices.push_back(static_cast<uint32_t>(t));
+                currentMesh.indices.push_back(static_cast<uint32_t>(t + 1));
             }
         }
     }
