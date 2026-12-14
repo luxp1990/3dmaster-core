@@ -43,7 +43,8 @@
 #include <TDocStd_Document.hxx>
 #include <Quantity_Color.hxx>
 #include <Quantity_ColorRGBA.hxx>
-#include <TDF_LabelSequence.hxx>
+#include <TDF_Label.hxx>
+#include <NCollection_Sequence.hxx>
 #include <TDF_Tool.hxx>
 #include <TDataStd_Name.hxx>
 #include <IGESControl_Reader.hxx>
@@ -57,11 +58,12 @@
 #include <TopoDS_Edge.hxx>
 #include <Poly_Triangulation.hxx>
 #include <Poly_PolygonOnTriangulation.hxx>
-#include <TColStd_Array1OfInteger.hxx>
+#include <NCollection_Array1.hxx>
 #include <Poly_Polygon3D.hxx>
 #include <TopLoc_Location.hxx>
-#include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
-#include <TopTools_ListOfShape.hxx>
+#include <NCollection_IndexedDataMap.hxx>
+#include <NCollection_List.hxx>
+#include <TopTools_ShapeMapHasher.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepLProp_SLProps.hxx>
 #include <Geom2d_Curve.hxx>
@@ -1766,14 +1768,14 @@ QVector<SubMesh> ModelLoaderWorker::tessellatePrototype(const TopoDS_Shape& shap
         edgeMesh.isFeatureEdge = true;
         edgeMesh.prototypeId = prototypeId;
 
-        TopTools_IndexedDataMapOfShapeListOfShape edgeToFaceMap;
+        NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher> edgeToFaceMap;
         TopExp::MapShapesAndAncestors(shape, TopAbs_EDGE, TopAbs_FACE, edgeToFaceMap);
 
     for (int i = 1; i <= edgeToFaceMap.Extent(); ++i) {
         if (isCancelled()) return result;
 
         const TopoDS_Edge& edge = TopoDS::Edge(edgeToFaceMap.FindKey(i));
-        const TopTools_ListOfShape& faces = edgeToFaceMap.FindFromIndex(i);
+        const NCollection_List<TopoDS_Shape>& faces = edgeToFaceMap.FindFromIndex(i);
 
         if (BRep_Tool::Degenerated(edge)) continue;
 
@@ -1798,7 +1800,7 @@ QVector<SubMesh> ModelLoaderWorker::tessellatePrototype(const TopoDS_Shape& shap
         if (!polyOnTri.IsNull() && !faceTri.IsNull() && polyOnTri->NbNodes() >= 2) {
             gp_Trsf trsf = locEdge.Transformation();
             bool hasTrsf = !locEdge.IsIdentity();
-            const TColStd_Array1OfInteger& nodeIndices = polyOnTri->Nodes();
+            const NCollection_Array1<int>& nodeIndices = polyOnTri->Nodes();
             for (int j = nodeIndices.Lower(); j < nodeIndices.Upper(); ++j) {
                 int n1 = nodeIndices.Value(j);
                 int n2 = nodeIndices.Value(j + 1);
@@ -1933,7 +1935,7 @@ static void walkAssemblyTree(const occ::handle<XCAFDoc_ShapeTool>& shapeTool,
 
     if (shapeTool->IsAssembly(protoLabel)) {
         recursionGuard.insert(entry);
-        TDF_LabelSequence components;
+        NCollection_Sequence<TDF_Label> components;
         shapeTool->GetComponents(protoLabel, components, Standard_False);
         for (int i = 1; i <= components.Length(); ++i) {
             walkAssemblyTree(shapeTool, colorTool, components.Value(i), currentLoc,
@@ -2084,7 +2086,7 @@ bool ModelLoaderWorker::parseSTEP(const QString& path, ModelDataPtr outModel) {
         occ::handle<XCAFDoc_ColorTool> colorTool = XCAFDoc_DocumentTool::ColorTool(docGuard.doc->Main());
 
         // 递归遍历 XCAF 装配树提取原型与实例
-        TDF_LabelSequence freeShapes;
+        NCollection_Sequence<TDF_Label> freeShapes;
         shapeTool->GetFreeShapes(freeShapes);
 
         std::vector<StepPrototype> prototypes;
