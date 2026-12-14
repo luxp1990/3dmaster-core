@@ -40,7 +40,9 @@ else()
     endif()
 endif()
 
+find_package(OpenGL REQUIRED)
 target_link_libraries(3dmaster_core PUBLIC
+    OpenGL::GL
     Qt6::Core
     Qt6::Gui
     Qt6::Widgets

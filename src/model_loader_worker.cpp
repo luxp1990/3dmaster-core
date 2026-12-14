@@ -753,6 +753,78 @@ bool ModelLoaderWorker::parseSTL(const QString& path, ModelDataPtr outModel) {
     return false;
 }
 
+// Keep OBJ corner attributes intact by emitting indices into the original face.
+// A fan is valid only when its triangles agree with the polygon winding.
+static bool triangulateObjFace(SubMesh& mesh, qsizetype first, const ModelLoaderWorker& worker) {
+    const qsizetype count = mesh.vertices.size() - first;
+    auto emitTriangle = [&](qsizetype a, qsizetype b, qsizetype c) {
+        mesh.indices << uint32_t(first + a) << uint32_t(first + b) << uint32_t(first + c);
+    };
+    if (count == 3) {
+        emitTriangle(0, 1, 2);
+        return true;
+    }
+
+    // Project onto the plane with the largest absolute signed area.
+    const Vertex* corners = mesh.vertices.constData() + first;
+    auto turn = [&](qsizetype a, qsizetype b, qsizetype c, int axis) {
+        const int x = (axis + 1) % 3, y = (axis + 2) % 3;
+        const auto& p = corners[a].position;
+        const auto& q = corners[b].position;
+        const auto& r = corners[c].position;
+        return (double(q[x]) - p[x]) * (double(r[y]) - p[y])
+             - (double(q[y]) - p[y]) * (double(r[x]) - p[x]);
+    };
+    double area[3] = {};
+    int axis = 0;
+    for (int k = 0; k < 3; ++k) {
+        for (qsizetype i = 1; i + 1 < count; ++i)
+            area[k] += turn(0, i, i + 1, k);
+        if (std::abs(area[k]) > std::abs(area[axis])) axis = k;
+    }
+    if (area[axis] == 0) return false;
+    const double sign = area[axis] > 0 ? 1.0 : -1.0;
+    auto orient = [&](qsizetype a, qsizetype b, qsizetype c) {
+        return sign * turn(a, b, c, axis);
+    };
+    bool fan = true;
+    for (qsizetype i = 1; i + 1 < count; ++i) {
+        if (orient(0, i, i + 1) < 0) { fan = false; break; }
+    }
+    if (fan) {
+        for (qsizetype i = 1; i + 1 < count; ++i)
+            emitTriangle(0, i, i + 1);
+        return true;
+    }
+
+    QVector<qsizetype> ring;
+    ring.reserve(count);
+    for (qsizetype i = 0; i < count; ++i) ring.append(i);
+    while (ring.size() > 3) {
+        const qsizetype n = ring.size();
+        for (qsizetype i = 0; i < n; ++i) {
+            if (worker.isCancelled()) return false;
+            const auto a = ring[(i + n - 1) % n], b = ring[i], c = ring[(i + 1) % n];
+            if (orient(a, b, c) <= 0) continue;
+            bool empty = true;
+            for (const auto p : ring) {
+                if (p == a || p == b || p == c) continue;
+                if (orient(a, b, p) >= 0 && orient(b, c, p) >= 0 && orient(c, a, p) >= 0) {
+                    empty = false;
+                    break;
+                }
+            }
+            if (!empty) continue;
+            emitTriangle(a, b, c);
+            ring.removeAt(i);
+            break;
+        }
+        if (ring.size() == n) return false;
+    }
+    emitTriangle(ring[0], ring[1], ring[2]);
+    return true;
+}
+
 bool ModelLoaderWorker::parseOBJ(const QString& path, ModelDataPtr outModel) {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) return false;
@@ -922,16 +994,13 @@ bool ModelLoaderWorker::parseOBJ(const QString& path, ModelDataPtr outModel) {
                 currentMesh.vertices.push_back(Vertex(pos, norm, tex, col));
             }
 
-            if (!faceValid) {
+            const auto firstIndex = currentMesh.indices.size();
+            if (!faceValid || !triangulateObjFace(currentMesh, firstVertex, *this)) {
+                if (isCancelled()) return false;
+                currentMesh.indices.resize(firstIndex);
                 currentMesh.vertices.resize(firstVertex);
                 currentMesh.hasVertexColors = previousHasColors;
                 continue;
-            }
-            // Add a triangle fan only after all face references have been accepted.
-            for (qsizetype t = firstVertex + 1; t + 1 < currentMesh.vertices.size(); ++t) {
-                currentMesh.indices.push_back(static_cast<uint32_t>(firstVertex));
-                currentMesh.indices.push_back(static_cast<uint32_t>(t));
-                currentMesh.indices.push_back(static_cast<uint32_t>(t + 1));
             }
         }
     }

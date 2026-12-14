@@ -1,4 +1,5 @@
 #include "model_loader_worker.h"
+#include "camera_clip.h"
 
 #include <QCoreApplication>
 #include <QDebug>
@@ -8,7 +9,8 @@
 static bool checkModel(const QTemporaryDir& dir, const char* name,
                        const QByteArray& source, int triangles, int vertices,
                        const QVector3D* expectedBoundsMax = nullptr,
-                       const QVector4D* expectedFirstColor = nullptr)
+                       const QVector4D* expectedFirstColor = nullptr,
+                       float expectedSignedArea = 0)
 {
     QFile obj(dir.filePath(QString::fromLatin1(name)));
     if (!obj.open(QIODevice::WriteOnly) || obj.write(source) != source.size())
@@ -34,6 +36,25 @@ static bool checkModel(const QTemporaryDir& dir, const char* name,
     if (passed && expectedFirstColor)
         passed = model && !model->meshes[0].vertices.isEmpty()
             && model->meshes[0].vertices[0].color == *expectedFirstColor;
+    if (passed && model) {
+        const float radius = model->boundingRadius;
+        const float distance = 2.6f * radius;
+        const auto clip = CameraClip::forView(distance, radius);
+        passed = clip.nearPlane > 0 && clip.nearPlane < distance - radius
+              && clip.farPlane > distance + radius;
+    }
+    if (passed && expectedSignedArea != 0) {
+        const auto& mesh = model->meshes.front();
+        auto point = [&](int i) { return mesh.vertices[mesh.indices[i]].position; };
+        float total = 0;
+        for (int i = 0; i < mesh.indices.size(); i += 3) {
+            const float area = QVector3D::crossProduct(point(i+1) - point(i),
+                                                        point(i+2) - point(i)).z() / 2;
+            if (area * expectedSignedArea <= 0) passed = false;
+            total += area;
+        }
+        passed &= qFuzzyCompare(total, expectedSignedArea);
+    }
     if (!passed)
         qCritical() << name << "failed: output model" << bool(model)
                     << "triangles" << (model ? model->totalTriangles : 0)
@@ -51,6 +72,11 @@ int main(int argc, char** argv)
 
     const QByteArray ordinary = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n";
     bool ok = true;
+    ok &= checkModel(dir, "tiny.obj", "v 0 0 0\nv .001 0 0\nv 0 .001 0\nf 1 2 3\n", 1, 3);
+    const QByteArray concave = "v 0 0 0\nv 3 0 0\nv 3 3 0\nv 2 3 0\n"
+                               "v 2 1 0\nv 1 1 0\nv 1 3 0\nv 0 3 0\n";
+    ok &= checkModel(dir, "ccw.obj", concave + "f 1 2 3 4 5 6 7 8\n", 6, 8, nullptr, nullptr, 7);
+    ok &= checkModel(dir, "cw.obj", concave + "f 8 7 6 5 4 3 2 1\n", 6, 8, nullptr, nullptr, -7);
     ok &= checkModel(dir, "plain.obj", ordinary + "f 1 2 3 4\n", 2, 4);
     ok &= checkModel(dir, "tabs.obj", "v\t0\t0\t0\nv\t1 0\t0\nv 0\t1 0\nf\t1\t2\t3\n", 1, 3);
     ok &= checkModel(dir, "comment.obj", ordinary + "f -4 -3 -2 # first triangle\n", 1, 3);

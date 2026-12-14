@@ -1,4 +1,5 @@
 #include "master_widget.h"
+#include "camera_clip.h"
 #include "i18n.h"
 #include <QMouseEvent>
 #include <QWheelEvent>
@@ -1059,11 +1060,8 @@ void MasterWidget::updateProjectionMatrix() {
     float aspect = static_cast<float>(w) / std::max(1, h);
 
     m_projMatrix.setToIdentity();
-    float nearPlane = std::max(0.01f, m_cameraDistance * 0.005f);
-    float farPlane = std::max(500.0f, m_cameraDistance * 50.0f);
-    if (m_model && m_model->boundingRadius > 1e-4f) {
-        farPlane = std::max(farPlane, (m_cameraDistance + m_model->boundingRadius) * 2.0f);
-    }
+    const auto [nearPlane, farPlane] = CameraClip::forView(
+        m_cameraDistance, m_model ? m_model->boundingRadius : 1.0f);
 
     if (m_orthographic) {
         float r = m_cameraDistance * 0.5f;
@@ -1242,7 +1240,7 @@ void MasterWidget::paintGL() {
     }
 
     // 2.2 绘制 CAD 原生特征硬轮廓线 (Shaded with Edges) (Batched)
-    if (m_batchedEdgeBufferDirty) {
+    if (m_showFeatureEdges && m_batchedEdgeBufferDirty) {
         updateBatchedEdgeBuffer();
     }
 
