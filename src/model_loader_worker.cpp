@@ -794,8 +794,11 @@ bool ModelLoaderWorker::parseOBJ(const QString& path, ModelDataPtr outModel) {
             emit sigProgress(40, master_i18n::tr("已解析 %1 行 OBJ 几何数据...", "Parsed %1 lines of OBJ geometry...").arg(lineCounter));
         }
 
-        QString line = in.readLine().trimmed();
-        if (line.isEmpty() || line.startsWith('#')) continue;
+        QString line = in.readLine();
+        const qsizetype comment = line.indexOf('#');
+        if (comment >= 0) line.truncate(comment);
+        line = line.simplified(); // OBJ fields may be separated by tabs as well as spaces.
+        if (line.isEmpty()) continue;
 
         QStringList tokens = line.split(' ', Qt::SkipEmptyParts);
         if (tokens.isEmpty()) continue;
@@ -882,7 +885,8 @@ bool ModelLoaderWorker::parseOBJ(const QString& path, ModelDataPtr outModel) {
             currentMesh.name = tokens[1];
         } else if (prefix == "f" && tokens.size() >= 4) {
             // 解析面索引，严格防御越界与负数相对索引
-            QVector<uint32_t> faceIndices;
+            const qsizetype firstVertex = currentMesh.vertices.size();
+            const bool previousHasColors = currentMesh.hasVertexColors;
             bool faceValid = true;
 
             for (int i = 1; i < tokens.size(); ++i) {
@@ -915,18 +919,19 @@ bool ModelLoaderWorker::parseOBJ(const QString& path, ModelDataPtr outModel) {
                     currentMesh.hasVertexColors = true;
                 }
 
-                uint32_t vIdx = static_cast<uint32_t>(currentMesh.vertices.size());
                 currentMesh.vertices.push_back(Vertex(pos, norm, tex, col));
-                faceIndices.push_back(vIdx);
             }
 
-            if (faceValid && faceIndices.size() >= 3) {
-                // 多边形三角化 (Fan 三角剖分)
-                for (int t = 1; t + 1 < faceIndices.size(); ++t) {
-                    currentMesh.indices.push_back(faceIndices[0]);
-                    currentMesh.indices.push_back(faceIndices[t]);
-                    currentMesh.indices.push_back(faceIndices[t + 1]);
-                }
+            if (!faceValid) {
+                currentMesh.vertices.resize(firstVertex);
+                currentMesh.hasVertexColors = previousHasColors;
+                continue;
+            }
+            // Add a triangle fan only after all face references have been accepted.
+            for (qsizetype t = firstVertex + 1; t + 1 < currentMesh.vertices.size(); ++t) {
+                currentMesh.indices.push_back(static_cast<uint32_t>(firstVertex));
+                currentMesh.indices.push_back(static_cast<uint32_t>(t));
+                currentMesh.indices.push_back(static_cast<uint32_t>(t + 1));
             }
         }
     }
@@ -956,10 +961,14 @@ bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
     int xSize = 4, ySize = 4, zSize = 4;
     int rOffset = -1, gOffset = -1, bOffset = -1;
     int rSize = 1, gSize = 1, bSize = 1;
+    int vertexPropertyCount = 0;
+    int xField = -1, yField = -1, zField = -1;
+    int rField = -1, gField = -1, bField = -1;
+    bool hasVertexListProperty = false;
     bool hasEndHeader = false;
 
     while (!file.atEnd()) {
-        line = file.readLine().trimmed();
+        line = file.readLine().simplified();
         if (line == "end_header") {
             hasEndHeader = true;
             break;
@@ -992,6 +1001,17 @@ bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
             if (inVertexProps && tokens.size() >= 3) {
                 QString ptype = tokens[1];
                 QString pname = tokens[2];
+                if (ptype == "list") {
+                    // A list has a variable row width; do not treat its count as a scalar coordinate.
+                    hasVertexListProperty = true;
+                }
+                const int field = vertexPropertyCount++;
+                if (pname == "x") xField = field;
+                else if (pname == "y") yField = field;
+                else if (pname == "z") zField = field;
+                else if (pname == "red" || pname == "r") rField = field;
+                else if (pname == "green" || pname == "g") gField = field;
+                else if (pname == "blue" || pname == "b") bField = field;
                 int psize = 4;
                 if (ptype == "char" || ptype == "uchar" || ptype == "uint8" || ptype == "int8") psize = 1;
                 else if (ptype == "short" || ptype == "ushort" || ptype == "int16" || ptype == "uint16") psize = 2;
@@ -1011,6 +1031,10 @@ bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
     }
 
     if (!hasEndHeader || vertexCount <= 0 || vertexCount > 50000000) return false;
+    if (!isBinaryLittleEndian) {
+        if (hasVertexListProperty || xField < 0 || yField < 0 || zField < 0) return false;
+        hasColor = rField >= 0 && gField >= 0 && bField >= 0;
+    }
     if (faceCount < 0 || faceCount > 50000000) faceCount = 0;
 
     auto isValidCoord3 = [](const QVector3D& v) {
@@ -1245,18 +1269,20 @@ bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
         for (int i = 0; i < vertexCount; ++i) {
             if (i % 20000 == 0 && isCancelled()) return false;
             while (!in.atEnd()) {
-                QString vLine = in.readLine().trimmed();
+                const QString vLine = in.readLine().simplified();
                 if (vLine.isEmpty()) continue;
-                QTextStream ts(&vLine);
-                float x = 0, y = 0, z = 0;
-                ts >> x >> y >> z;
-                QVector3D pos(x, y, z);
+                const QStringList fields = vLine.split(' ');
+                if (fields.size() < vertexPropertyCount) return false;
+                QVector3D pos(fields[xField].toFloat(),
+                              fields[yField].toFloat(),
+                              fields[zField].toFloat());
                 if (!isValidCoord3(pos)) pos = QVector3D(0, 0, 0);
 
                 Vertex v(pos);
                 if (hasColor) {
-                    float r = 255, g = 255, b = 255;
-                    ts >> r >> g >> b;
+                    const float r = fields[rField].toFloat();
+                    const float g = fields[gField].toFloat();
+                    const float b = fields[bField].toFloat();
                     v.color = QVector4D(r > 1.0f ? r / 255.0f : r,
                                        g > 1.0f ? g / 255.0f : g,
                                        b > 1.0f ? b / 255.0f : b, 1.0f);
@@ -1437,6 +1463,9 @@ bool ModelLoaderWorker::parseOFF(const QString& path, ModelDataPtr outModel) {
         }
         readFaces++;
     }
+
+    // A face-based OFF with no drawable triangles is not a successful preview.
+    if (faceCount > 0 && mesh.indices.isEmpty()) return false;
 
     // 计算法线
     for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
@@ -2388,7 +2417,7 @@ bool ModelLoaderWorker::parse3MF(const QString& path, ModelDataPtr outModel) {
         QMatrix4x4 transform;
     };
 
-    auto parse3MFTransform = [](const QString& str) -> QMatrix4x4 {
+    auto parse3MFTransform = [](const QString& str, float unitScale) -> QMatrix4x4 {
         QMatrix4x4 m;
         m.setToIdentity();
         if (str.isEmpty()) return m;
@@ -2404,9 +2433,9 @@ bool ModelLoaderWorker::parse3MF(const QString& path, ModelDataPtr outModel) {
             float m20 = sanitizeFloat(parts[6].toFloat());
             float m21 = sanitizeFloat(parts[7].toFloat());
             float m22 = sanitizeFloat(parts[8].toFloat());
-            float m30 = sanitizeFloat(parts[9].toFloat());
-            float m31 = sanitizeFloat(parts[10].toFloat());
-            float m32 = sanitizeFloat(parts[11].toFloat());
+            float m30 = sanitizeFloat(parts[9].toFloat()) * unitScale;
+            float m31 = sanitizeFloat(parts[10].toFloat()) * unitScale;
+            float m32 = sanitizeFloat(parts[11].toFloat()) * unitScale;
             m = QMatrix4x4(
                 m00, m10, m20, m30,
                 m01, m11, m21, m31,
@@ -2512,12 +2541,12 @@ bool ModelLoaderWorker::parse3MF(const QString& path, ModelDataPtr outModel) {
             } else if (name == QLatin1String("component") && inObject) {
                 RawObject::Component comp;
                 comp.objectId = xml.attributes().value("objectid").toInt();
-                comp.transform = parse3MFTransform(xml.attributes().value("transform").toString());
+                comp.transform = parse3MFTransform(xml.attributes().value("transform").toString(), unitScale);
                 curObj.components.push_back(comp);
             } else if (name == QLatin1String("item")) {
                 BuildItem item;
                 item.objectId = xml.attributes().value("objectid").toInt();
-                item.transform = parse3MFTransform(xml.attributes().value("transform").toString());
+                item.transform = parse3MFTransform(xml.attributes().value("transform").toString(), unitScale);
                 buildItems.push_back(item);
             }
         } else if (token == QXmlStreamReader::EndElement) {
