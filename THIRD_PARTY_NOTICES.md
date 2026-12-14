@@ -4,9 +4,9 @@
 
 This file is a **draft inventory** of components used by `3dmaster-core`. It is not a legal opinion, a license grant, or a compliance conclusion. Read the upstream terms before you distribute a binary, and get advice from a qualified person when you need it.
 
-代码依赖以提交 `268020bce179e8ff3870f7e9da8b43105fcb3bdb` 为准。annotated tag `v1.2.6` 指向该提交，宿主 `3dmaster-seer` 与 `3dmaster-quicklook` 的 v1.2.6 也把 `core/` 固定在这里。该 tag **不包含**本文件；本文件是随后补上的文档。本仓库**没有**把下列第三方源码树放进 git。
+代码依赖以 annotated tag `v1.2.7` 所指提交为准，宿主 `3dmaster-seer` 与 `3dmaster-quicklook` 的 v1.2.7 也把 `core/` 固定在该提交。本仓库**没有**把下列第三方源码树放进 git。
 
-The dependency description matches commit `268020bce179e8ff3870f7e9da8b43105fcb3bdb`. Annotated tag `v1.2.6` points at that commit, and host `3dmaster-seer` / `3dmaster-quicklook` v1.2.6 pin `core/` there. That tag does **not** contain this file; this file was added afterward as documentation. This repository does **not** vendor the third-party source trees below.
+The dependency description matches the commit pointed to by annotated tag `v1.2.7`, and host `3dmaster-seer` / `3dmaster-quicklook` v1.2.7 pin `core/` at that commit. This repository does **not** vendor the third-party source trees below.
 
 ## 本仓库源码 / This repository
 
