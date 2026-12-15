@@ -784,7 +784,20 @@ static bool triangulateObjFace(SubMesh& mesh, qsizetype first, const ModelLoader
             area[k] += turn(0, i, i + 1, k);
         if (std::abs(area[k]) > std::abs(area[axis])) axis = k;
     }
-    if (area[axis] == 0) return false;
+    const qsizetype firstIndex = mesh.indices.size();
+    // Never silently drop a face: when ear clipping cannot proceed (or is
+    // not worth its O(n^3) cost), roll back any partial ears and fall back
+    // to the pre-ear-clipping fan triangulation so something is drawn.
+    auto fanFallback = [&](const char* reason) {
+        mesh.indices.resize(firstIndex);
+        qWarning() << "[OBJ] Face triangulation fallback to fan:" << reason
+                   << "corners =" << count;
+        for (qsizetype i = 1; i + 1 < count; ++i)
+            emitTriangle(0, i, i + 1);
+        return true;
+    };
+    if (area[axis] == 0)
+        return fanFallback("degenerate (zero signed area) face");
     const double sign = area[axis] > 0 ? 1.0 : -1.0;
     auto orient = [&](qsizetype a, qsizetype b, qsizetype c) {
         return sign * turn(a, b, c, axis);
@@ -798,6 +811,11 @@ static bool triangulateObjFace(SubMesh& mesh, qsizetype first, const ModelLoader
             emitTriangle(0, i, i + 1);
         return true;
     }
+    // Ear clipping below is O(n^3); cap it so one huge n-gon cannot occupy
+    // the loader thread for an unbounded time.
+    constexpr qsizetype kMaxEarClipCorners = 512;
+    if (count > kMaxEarClipCorners)
+        return fanFallback("corner count exceeds ear-clipping cap");
 
     QVector<qsizetype> ring;
     ring.reserve(count);
@@ -807,11 +825,34 @@ static bool triangulateObjFace(SubMesh& mesh, qsizetype first, const ModelLoader
         for (qsizetype i = 0; i < n; ++i) {
             if (worker.isCancelled()) return false;
             const auto a = ring[(i + n - 1) % n], b = ring[i], c = ring[(i + 1) % n];
-            if (orient(a, b, c) <= 0) continue;
+            // Duplicate corner: it contributes no area; drop it from the
+            // ring instead of letting it block every ear that touches it.
+            if (corners[b].position == corners[a].position
+                || corners[b].position == corners[c].position) {
+                ring.removeAt(i);
+                break;
+            }
+            const double earTurn = orient(a, b, c);
+            if (earTurn == 0) {
+                // Collinear corner lying between its neighbours likewise
+                // contributes no area and can simply leave the ring.
+                const QVector3D ba = corners[b].position - corners[a].position;
+                const QVector3D bc = corners[b].position - corners[c].position;
+                if (QVector3D::dotProduct(ba, bc) <= 0) {
+                    ring.removeAt(i);
+                    break;
+                }
+                continue;
+            }
+            if (earTurn < 0) continue;
             bool empty = true;
             for (const auto p : ring) {
                 if (p == a || p == b || p == c) continue;
-                if (orient(a, b, p) >= 0 && orient(b, c, p) >= 0 && orient(c, a, p) >= 0) {
+                // A point strictly inside blocks the ear, as does a point
+                // on the diagonal c-a (clipping past it would strand the
+                // remainder). A point merely on a polygon edge a-b or b-c
+                // (a collinear corner) must not stall clipping.
+                if (orient(a, b, p) > 0 && orient(b, c, p) > 0 && orient(c, a, p) >= 0) {
                     empty = false;
                     break;
                 }
@@ -821,8 +862,11 @@ static bool triangulateObjFace(SubMesh& mesh, qsizetype first, const ModelLoader
             ring.removeAt(i);
             break;
         }
-        if (ring.size() == n) return false;
+        if (ring.size() == n)
+            return fanFallback("no ear found (degenerate or self-intersecting face)");
     }
+    if (orient(ring[0], ring[1], ring[2]) <= 0)
+        return fanFallback("degenerate remainder after ear clipping");
     emitTriangle(ring[0], ring[1], ring[2]);
     return true;
 }
