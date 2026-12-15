@@ -848,11 +848,11 @@ static bool triangulateObjFace(SubMesh& mesh, qsizetype first, const ModelLoader
             bool empty = true;
             for (const auto p : ring) {
                 if (p == a || p == b || p == c) continue;
-                // Only a point strictly inside blocks the ear. A point on
-                // the ear boundary (collinear point on an edge or on the
-                // diagonal) still leaves a valid triangulation of the
-                // remainder, so it must not stall clipping.
-                if (orient(a, b, p) > 0 && orient(b, c, p) > 0 && orient(c, a, p) > 0) {
+                // A point strictly inside blocks the ear, as does a point
+                // on the diagonal c-a (clipping past it would strand the
+                // remainder). A point merely on a polygon edge a-b or b-c
+                // (a collinear corner) must not stall clipping.
+                if (orient(a, b, p) > 0 && orient(b, c, p) > 0 && orient(c, a, p) >= 0) {
                     empty = false;
                     break;
                 }
