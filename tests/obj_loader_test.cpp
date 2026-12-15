@@ -5,6 +5,7 @@
 #include <QDebug>
 #include <QFile>
 #include <QTemporaryDir>
+#include <cmath>
 
 static bool checkModel(const QTemporaryDir& dir, const char* name,
                        const QByteArray& source, int triangles, int vertices,
@@ -78,6 +79,29 @@ int main(int argc, char** argv)
     ok &= checkModel(dir, "ccw.obj", concave + "f 1 2 3 4 5 6 7 8\n", 6, 8, nullptr, nullptr, 7);
     ok &= checkModel(dir, "cw.obj", concave + "f 8 7 6 5 4 3 2 1\n", 6, 8, nullptr, nullptr, -7);
     ok &= checkModel(dir, "plain.obj", ordinary + "f 1 2 3 4\n", 2, 4);
+    // Collinear corner on the bottom edge and a duplicated corner must not
+    // stall ear clipping or leave a degenerate triangle behind.
+    ok &= checkModel(dir, "collinear.obj",
+                     concave + "v 1.5 0 0\nf 1 9 2 3 4 5 6 7 8\n",
+                     6, 9, nullptr, nullptr, 7);
+    ok &= checkModel(dir, "duplicate.obj", concave + "f 1 2 3 4 5 5 6 7 8\n",
+                     6, 9, nullptr, nullptr, 7);
+    // A concave face above the ear-clipping cap falls back to a fan
+    // (598 triangles) instead of occupying the loader thread in O(n^3).
+    {
+        QByteArray star;
+        for (int i = 0; i < 600; ++i) {
+            const double angle = 2 * 3.141592653589793 * i / 600;
+            const double radius = (i % 2 == 0) ? 2.0 : 1.0;
+            star += QByteArray("v ") + QByteArray::number(radius * std::cos(angle), 'f', 6)
+                  + ' ' + QByteArray::number(radius * std::sin(angle), 'f', 6) + " 0\n";
+        }
+        star += 'f';
+        for (int i = 1; i <= 600; ++i)
+            star += ' ' + QByteArray::number(i);
+        star += '\n';
+        ok &= checkModel(dir, "large-ngon.obj", star, 598, 600);
+    }
     ok &= checkModel(dir, "tabs.obj", "v\t0\t0\t0\nv\t1 0\t0\nv 0\t1 0\nf\t1\t2\t3\n", 1, 3);
     ok &= checkModel(dir, "comment.obj", ordinary + "f -4 -3 -2 # first triangle\n", 1, 3);
     ok &= checkModel(dir, "mixed.obj", ordinary + "f 1 2 9\nf 1 2 3\n", 1, 3);
