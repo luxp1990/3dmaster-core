@@ -11,6 +11,8 @@
 #include <memory>
 #include <algorithm>
 #include <optional>
+#include <cmath>
+#include <limits>
 
 /**
  * @brief 单个顶点的数据布局 (位置 + 法线 + 纹理坐标 + 顶点色)
@@ -26,6 +28,13 @@ struct Vertex {
            const QVector2D& tex = QVector2D(), const QVector4D& col = QVector4D(1.0f, 1.0f, 1.0f, 1.0f))
         : position(pos), normal(norm), texCoord(tex), color(col) {}
 };
+
+namespace model_bounds_detail {
+inline QVector3D limit() {
+    constexpr float m = (std::numeric_limits<float>::max)();
+    return QVector3D(m, m, m);
+}
+} // namespace model_bounds_detail
 
 /**
  * @brief 单个子网格 (Submesh / Part)
@@ -51,14 +60,14 @@ struct SubMesh {
     QMatrix4x4 transform;       // 实例世界空间变换矩阵 (默认单位阵)
     int prototypeId = -1;       // 引用的原型网格 ID (>= 0 时启用 GPU 共享缓冲)
     // 空间包围盒 (用于快速几何定位与8角点视锥体裁剪)
-    QVector3D localAabbMin = QVector3D(1e9f, 1e9f, 1e9f);
-    QVector3D localAabbMax = QVector3D(-1e9f, -1e9f, -1e9f);
+    QVector3D localAabbMin = model_bounds_detail::limit();
+    QVector3D localAabbMax = -model_bounds_detail::limit();
     bool hasLocalAabb = false;
 
     void updateLocalAabb() {
         if (vertices.isEmpty()) return;
-        localAabbMin = QVector3D(1e9f, 1e9f, 1e9f);
-        localAabbMax = QVector3D(-1e9f, -1e9f, -1e9f);
+        localAabbMin = model_bounds_detail::limit();
+        localAabbMax = -model_bounds_detail::limit();
         bool hasValidVertex = false;
         for (const auto& v : vertices) {
             if (std::isnan(v.position.x()) || std::isnan(v.position.y()) || std::isnan(v.position.z()) ||
@@ -113,8 +122,8 @@ struct ModelData {
         hasTextures = false;
         partTriangles.clear();
 
-        boundsMin = QVector3D(1e9f, 1e9f, 1e9f);
-        boundsMax = QVector3D(-1e9f, -1e9f, -1e9f);
+        boundsMin = model_bounds_detail::limit();
+        boundsMax = -model_bounds_detail::limit();
 
         for (auto& mesh : meshes) {
             if (!mesh.isFeatureEdge) {
@@ -177,7 +186,7 @@ struct ModelData {
             }
         }
 
-        if (totalVertices == 0) {
+        if (totalVertices == 0 || boundsMin.x() > boundsMax.x()) {
             boundsMin = QVector3D(-1, -1, -1);
             boundsMax = QVector3D(1, 1, 1);
             center = QVector3D(0, 0, 0);
@@ -185,8 +194,10 @@ struct ModelData {
             return;
         }
 
-        center = (boundsMin + boundsMax) * 0.5f;
-        boundingRadius = (boundsMax - boundsMin).length() * 0.5f;
+        center = boundsMin * 0.5f + boundsMax * 0.5f;
+        boundingRadius = float(0.5 * std::hypot(double(boundsMax.x()) - boundsMin.x(),
+                                    double(boundsMax.y()) - boundsMin.y(),
+                                    double(boundsMax.z()) - boundsMin.z()));
         if (boundingRadius < 1e-4f) boundingRadius = 1.0f;
     }
 };
