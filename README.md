@@ -40,15 +40,15 @@
 
 ```bash
 git submodule add https://github.com/luxp1990/3dmaster-core.git core
-# 当前最新配套 tag 为 v1.2.8
-git -C core checkout v1.2.8
+# 当前最新配套 tag 为 v1.2.9
+git -C core checkout v1.2.9
 ```
 
 在宿主 `CMakeLists.txt` 中通过 `add_subdirectory(.../core ...)` 引入并链接 `3dmaster_core`（支持传入 `OCCT_DIR` / `OCCT_INCLUDE_DIR` 或开启 `3DMASTER_CORE_DISABLE_OCCT`）。
 
 ### 版本号规则
-- **锁定同步版本（Lockstep Versioning）**：宿主插件版本与本仓 tag 对齐；当前最新为 **v1.2.8**（即 `3dmaster-seer` v1.2.8 与 `3dmaster-quicklook` v1.2.8 的 `core/` 子模块所指提交）。请检出本仓已经存在、且与所用宿主版本相同的 tag。
-- 本仓已有 tag：`v1.2.0`、`v1.2.1`、`v1.2.6`、`v1.2.7`、`v1.2.8`。宿主 `v1.2.2` 与 `v1.2.1` 指向同一提交。宿主 `v1.2.3`–`v1.2.5` 在本仓没有同名 tag，`git checkout` 这些名字会失败。
+- **锁定同步版本（Lockstep Versioning）**：宿主插件版本与本仓 tag 对齐；当前最新为 **v1.2.9**（即 `3dmaster-seer` v1.2.9 与 `3dmaster-quicklook` v1.2.9 的 `core/` 子模块所指提交）。请检出本仓已经存在、且与所用宿主版本相同的 tag。
+- 本仓已有 tag：`v1.2.0`、`v1.2.1`、`v1.2.6`、`v1.2.7`、`v1.2.8`、`v1.2.9`。宿主 `v1.2.2` 与 `v1.2.1` 指向同一提交。宿主 `v1.2.3`–`v1.2.5` 在本仓没有同名 tag，`git checkout` 这些名字会失败。
 
 ### 许可证
 本仓库源码按根目录 [LICENSE](LICENSE) 前半的 **MIT** 正文授权。同一文件在 MIT 正文之后说明本项目使用 Open CASCADE Technology (OCCT)，并给出 [OCCT 许可页面](https://dev.opencascade.org/resources/licensing)（文件中写的是 GNU LGPL 2.1 及附加例外）。第三方组件索引草稿见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，该文件不是法律意见。
@@ -90,15 +90,15 @@ Each plugin repository pins `3dmaster-core` as a Git submodule at repo-root `cor
 
 ```bash
 git submodule add https://github.com/luxp1990/3dmaster-core.git core
-# Current latest lockstep tag is v1.2.8
-git -C core checkout v1.2.8
+# Current latest lockstep tag is v1.2.9
+git -C core checkout v1.2.9
 ```
 
 The shell `CMakeLists.txt` adds `core/` via `add_subdirectory(...)` and links `3dmaster_core` (reusing the shell's `Qt6` and `OCCT_DIR` / `OCCT_INCLUDE_DIR` configuration, or `3DMASTER_CORE_DISABLE_OCCT=ON` for mesh-only test builds).
 
 ### Versioning Rule
-- **Lockstep Versioning**: host plugin versions align with this repository’s tags; the current latest is **v1.2.8** (the commit pinned as the `core/` submodule of `3dmaster-seer` v1.2.8 and `3dmaster-quicklook` v1.2.8). Check out a tag that exists here and matches the host release you are building.
-- Tags in this repository today: `v1.2.0`, `v1.2.1`, `v1.2.6`, `v1.2.7`, and `v1.2.8`. Host `v1.2.2` points at the same commit as `v1.2.1`. Host `v1.2.3`–`v1.2.5` have no matching tag here, so `git checkout` of those names fails.
+- **Lockstep Versioning**: host plugin versions align with this repository’s tags; the current latest is **v1.2.9** (the commit pinned as the `core/` submodule of `3dmaster-seer` v1.2.9 and `3dmaster-quicklook` v1.2.9). Check out a tag that exists here and matches the host release you are building.
+- Tags in this repository today: `v1.2.0`, `v1.2.1`, `v1.2.6`, `v1.2.7`, `v1.2.8`, and `v1.2.9`. Host `v1.2.2` points at the same commit as `v1.2.1`. Host `v1.2.3`–`v1.2.5` have no matching tag here, so `git checkout` of those names fails.
 
 ### License
 Source in this repository is under the **MIT** text at the top of [LICENSE](LICENSE). The same file then states that the project uses Open CASCADE Technology (OCCT) and links to the [OCCT licensing page](https://dev.opencascade.org/resources/licensing) (the file names GNU LGPL 2.1 with an additional exception). A draft index of third-party components is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). That file is not a legal opinion.
