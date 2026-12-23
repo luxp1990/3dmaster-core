@@ -5,6 +5,9 @@
 #include <QDir>
 #include <QTextStream>
 #include <QDataStream>
+#include <QtEndian>
+#include <cstring>
+#include <limits>
 #include <QCryptographicHash>
 #include <QDebug>
 #include <QDateTime>
@@ -1058,6 +1061,56 @@ bool ModelLoaderWorker::parseOBJ(const QString& path, ModelDataPtr outModel) {
     return !outModel->meshes.isEmpty();
 }
 
+namespace {
+enum class PlyScalar { Invalid, I8, U8, I16, U16, I32, U32, F32, F64 };
+
+PlyScalar plyType(const QByteArray& name) {
+    if (name == "char" || name == "int8") return PlyScalar::I8;
+    if (name == "uchar" || name == "uint8") return PlyScalar::U8;
+    if (name == "short" || name == "int16") return PlyScalar::I16;
+    if (name == "ushort" || name == "uint16") return PlyScalar::U16;
+    if (name == "int" || name == "int32") return PlyScalar::I32;
+    if (name == "uint" || name == "uint32") return PlyScalar::U32;
+    if (name == "float" || name == "float32") return PlyScalar::F32;
+    if (name == "double" || name == "float64") return PlyScalar::F64;
+    return PlyScalar::Invalid;
+}
+int plySize(PlyScalar t) {
+    switch (t) {
+    case PlyScalar::I8: case PlyScalar::U8: return 1;
+    case PlyScalar::I16: case PlyScalar::U16: return 2;
+    case PlyScalar::I32: case PlyScalar::U32: case PlyScalar::F32: return 4;
+    case PlyScalar::F64: return 8;
+    default: return 0;
+    }
+}
+bool plyInteger(PlyScalar t) {
+    return t != PlyScalar::Invalid && t != PlyScalar::F32 && t != PlyScalar::F64;
+}
+// Packed records may be unaligned. Convert little-endian bits before decoding.
+double plyValue(const char* p, PlyScalar t) {
+    switch (t) {
+    case PlyScalar::I8: return qFromLittleEndian<qint8>(p);
+    case PlyScalar::U8: return qFromLittleEndian<quint8>(p);
+    case PlyScalar::I16: return qFromLittleEndian<qint16>(p);
+    case PlyScalar::U16: return qFromLittleEndian<quint16>(p);
+    case PlyScalar::I32: return qFromLittleEndian<qint32>(p);
+    case PlyScalar::U32: return qFromLittleEndian<quint32>(p);
+    case PlyScalar::F32: {
+        auto bits = qFromLittleEndian<quint32>(p);
+        float f; std::memcpy(&f, &bits, sizeof f); return f;
+    }
+    case PlyScalar::F64: {
+        auto bits = qFromLittleEndian<quint64>(p);
+        double d; std::memcpy(&d, &bits, sizeof d); return d;
+    }
+    default: return 0;
+    }
+}
+struct PlyField { int offset; PlyScalar type; };
+struct PlyFaceField { PlyScalar item, count; bool indices; };
+} // namespace
+
 bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
     traceWorkerLog("parsePLY: Loading " + path);
     QFile file(path);
@@ -1071,11 +1124,9 @@ bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
     bool inVertexProps = false;
     int vertexByteSize = 0;
     bool hasColor = false;
-    bool colorIsFloat = false;
-    int xOffset = 0, yOffset = 4, zOffset = 8;
-    int xSize = 4, ySize = 4, zSize = 4;
-    int rOffset = -1, gOffset = -1, bOffset = -1;
-    int rSize = 1, gSize = 1, bSize = 1;
+    bool inFaceProps = false, hasIndexList = false;
+    QVector<PlyField> vertexFields;
+    QVector<PlyFaceField> faceFields;
     int vertexPropertyCount = 0;
     int xField = -1, yField = -1, zField = -1;
     int rField = -1, gField = -1, bField = -1;
@@ -1102,11 +1153,14 @@ bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
             }
         } else if (tokens[0] == "element") {
             if (tokens.size() >= 3) {
+                inFaceProps = tokens[1] == "face";
                 if (tokens[1] == "vertex") {
                     vertexCount = tokens[2].toInt();
                     inVertexProps = true;
                 } else if (tokens[1] == "face") {
-                    faceCount = tokens[2].toInt();
+                    bool validCount = false;
+                    faceCount = tokens[2].toInt(&validCount);
+                    if (!validCount || faceCount < 0 || faceCount > 50000000) return false;
                     inVertexProps = false;
                 } else {
                     inVertexProps = false;
@@ -1127,30 +1181,32 @@ bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
                 else if (pname == "red" || pname == "r") rField = field;
                 else if (pname == "green" || pname == "g") gField = field;
                 else if (pname == "blue" || pname == "b") bField = field;
-                int psize = 4;
-                if (ptype == "char" || ptype == "uchar" || ptype == "uint8" || ptype == "int8") psize = 1;
-                else if (ptype == "short" || ptype == "ushort" || ptype == "int16" || ptype == "uint16") psize = 2;
-                else if (ptype == "int" || ptype == "uint" || ptype == "float" || ptype == "float32" || ptype == "int32" || ptype == "uint32") psize = 4;
-                else if (ptype == "double" || ptype == "float64") psize = 8;
-
-                if (pname == "x") { xOffset = vertexByteSize; xSize = psize; }
-                else if (pname == "y") { yOffset = vertexByteSize; ySize = psize; }
-                else if (pname == "z") { zOffset = vertexByteSize; zSize = psize; }
-                else if (pname == "red" || pname == "r") { rOffset = vertexByteSize; rSize = psize; hasColor = true; colorIsFloat = (psize >= 4); }
-                else if (pname == "green" || pname == "g") { gOffset = vertexByteSize; gSize = psize; }
-                else if (pname == "blue" || pname == "b") { bOffset = vertexByteSize; bSize = psize; }
-
-                vertexByteSize += psize;
+                const PlyScalar type = plyType(tokens[1]);
+                const int width = plySize(type);
+                if (isBinaryLittleEndian) {
+                    if (!width || vertexByteSize > (std::numeric_limits<int>::max)() - width) return false;
+                    vertexFields.push_back({vertexByteSize, type});
+                    vertexByteSize += width;
+                }
+            } else if (inFaceProps && isBinaryLittleEndian) {
+                const bool list = tokens.value(1) == "list";
+                if (tokens.size() != (list ? 5 : 3)) return false;
+                const auto item = plyType(tokens[list ? 3 : 1]);
+                const auto count = list ? plyType(tokens[2]) : PlyScalar::Invalid;
+                const auto name = tokens.last();
+                const bool indices = name == "vertex_indices" || name == "vertex_index";
+                if (!plySize(item) || (list && !plyInteger(count))
+                    || (indices && (!list || !plyInteger(item) || hasIndexList))) return false;
+                hasIndexList |= indices;
+                faceFields.push_back({item, count, indices});
             }
         }
     }
 
     if (!hasEndHeader || vertexCount <= 0 || vertexCount > 50000000) return false;
-    if (!isBinaryLittleEndian) {
-        if (hasVertexListProperty || xField < 0 || yField < 0 || zField < 0) return false;
-        hasColor = rField >= 0 && gField >= 0 && bField >= 0;
-    }
-    if (faceCount < 0 || faceCount > 50000000) faceCount = 0;
+    if (hasVertexListProperty || xField < 0 || yField < 0 || zField < 0) return false;
+    hasColor = rField >= 0 && gField >= 0 && bField >= 0;
+    if (isBinaryLittleEndian && faceCount > 0 && !hasIndexList) return false;
 
     auto isValidCoord3 = [](const QVector3D& v) {
         return !std::isnan(v.x()) && !std::isnan(v.y()) && !std::isnan(v.z()) &&
@@ -1173,211 +1229,76 @@ bool ModelLoaderWorker::parsePLY(const QString& path, ModelDataPtr outModel) {
     mesh.vertices.reserve(std::min(vertexCount, 5000000));
 
     if (isBinaryLittleEndian) {
-        if (vertexByteSize <= 0) vertexByteSize = 12; // 默认 3 个 float
-        // 防御算术溢出
-        qint64 totalVBytes = static_cast<qint64>(vertexCount) * static_cast<qint64>(vertexByteSize);
-        if (totalVBytes <= 0 || totalVBytes > 2000000000LL) return false;
+        const qint64 vertexBytes = qint64(vertexCount) * vertexByteSize;
+        const qint64 start = file.pos(), fileEnd = file.size();
+        if (vertexBytes <= 0 || vertexBytes > 2000000000LL || vertexBytes > fileEnd - start)
+            return false;
 
-        qint64 dataOffset = file.pos();
-        bool mmapHandled = false;
-
-        auto readCoord = [](const char* ptr, int size) -> float {
-            if (size == 8) {
-                return static_cast<float>(*reinterpret_cast<const double*>(ptr));
-            }
-            return *reinterpret_cast<const float*>(ptr);
-        };
-        auto readColorChannel = [](const char* ptr, int size) -> float {
-            if (size == 8) {
-                return static_cast<float>(*reinterpret_cast<const double*>(ptr));
-            }
-            if (size >= 4) {
-                return *reinterpret_cast<const float*>(ptr);
-            }
-            return *reinterpret_cast<const uint8_t*>(ptr) / 255.0f;
-        };
-
-        if (qEnvironmentVariableIntValue("3DMASTER_USE_MMAP") == 1) {
-            uchar* mapped = file.map(0, file.size());
-            if (mapped) {
-                mmapHandled = true;
-                const char* vPtr = reinterpret_cast<const char*>(mapped) + dataOffset;
-                const qint64 bufSize = file.size() - dataOffset;
-
-                for (int i = 0; i < vertexCount; ++i) {
-                    if (i % 20000 == 0) {
-                        if (isCancelled()) {
-                            file.unmap(mapped);
-                            return false;
-                        }
-                    }
-                    qint64 offset = static_cast<qint64>(i) * vertexByteSize;
-                    if (offset + vertexByteSize > bufSize) break;
-                    if (offset + xOffset + xSize > bufSize || offset + yOffset + ySize > bufSize || offset + zOffset + zSize > bufSize) break;
-
-                    float x = readCoord(vPtr + offset + xOffset, xSize);
-                    float y = readCoord(vPtr + offset + yOffset, ySize);
-                    float z = readCoord(vPtr + offset + zOffset, zSize);
-
-                    QVector3D pos(x, y, z);
-                    if (!isValidCoord3(pos)) pos = QVector3D(0, 0, 0);
-
-                    Vertex v(pos);
-                    if (hasColor && rOffset >= 0 && gOffset >= 0 && bOffset >= 0) {
-                        if (colorIsFloat) {
-                            if (offset + rOffset + rSize <= bufSize && offset + gOffset + gSize <= bufSize && offset + bOffset + bSize <= bufSize) {
-                                float r = readColorChannel(vPtr + offset + rOffset, rSize);
-                                float g = readColorChannel(vPtr + offset + gOffset, gSize);
-                                float b = readColorChannel(vPtr + offset + bOffset, bSize);
-                                v.color = QVector4D(r, g, b, 1.0f);
-                            }
-                        } else {
-                            if (offset + rOffset + 1 <= bufSize && offset + gOffset + 1 <= bufSize && offset + bOffset + 1 <= bufSize) {
-                                uint8_t r = *reinterpret_cast<const uint8_t*>(vPtr + offset + rOffset);
-                                uint8_t g = *reinterpret_cast<const uint8_t*>(vPtr + offset + gOffset);
-                                uint8_t b = *reinterpret_cast<const uint8_t*>(vPtr + offset + bOffset);
-                                v.color = QVector4D(r / 255.0f, g / 255.0f, b / 255.0f, 1.0f);
-                            }
-                        }
-                    }
-                    mesh.vertices.push_back(v);
-                }
-
-                // 读取 Face 拓扑面片 (MMAP)
-                if (faceCount > 0) {
-                    qint64 faceOffset = static_cast<qint64>(vertexCount) * vertexByteSize;
-                    for (int f = 0; f < faceCount; ++f) {
-                        if (f % 20000 == 0) {
-                            if (isCancelled()) {
-                                file.unmap(mapped);
-                                return false;
-                            }
-                        }
-                        if (faceOffset + 1 > bufSize) {
-                            mmapHandled = false; // bounds check fail, fallback
-                            break;
-                        }
-
-                        uint8_t nVerts = *reinterpret_cast<const uint8_t*>(vPtr + faceOffset);
-                        faceOffset += 1;
-
-                        if (nVerts < 3 || nVerts > 64) {
-                            if (nVerts > 64) {
-                                faceOffset += static_cast<qint64>(nVerts) * 4;
-                            }
-                            continue;
-                        }
-
-                        if (faceOffset + static_cast<qint64>(nVerts) * 4 > bufSize) {
-                            mmapHandled = false; // bounds check fail, fallback
-                            break;
-                        }
-
-                        std::vector<uint32_t> fIndices(nVerts);
-                        bool faceIndicesOk = true;
-                        for (int k = 0; k < nVerts; ++k) {
-                            int32_t idx = *reinterpret_cast<const int32_t*>(vPtr + faceOffset);
-                            faceOffset += 4;
-                            if (idx < 0 || idx >= mesh.vertices.size()) {
-                                faceIndicesOk = false;
-                            } else {
-                                fIndices[k] = static_cast<uint32_t>(idx);
-                            }
-                        }
-                        if (!faceIndicesOk) continue;
-
-                        for (size_t t = 1; t + 1 < fIndices.size(); ++t) {
-                            mesh.indices.push_back(fIndices[0]);
-                            mesh.indices.push_back(fIndices[t]);
-                            mesh.indices.push_back(fIndices[t + 1]);
-                        }
-                    }
-                }
-                file.unmap(mapped);
-                if (!mmapHandled) {
-                    mesh.vertices.clear();
-                    mesh.indices.clear();
-                    file.seek(dataOffset);
-                }
-            }
-        }
-        if (!mmapHandled) {
-            QByteArray vBuffer = file.read(totalVBytes);
-            const char* vPtr = vBuffer.constData();
-            const qint64 bufSize = vBuffer.size();
-
-            for (int i = 0; i < vertexCount; ++i) {
+        auto decodeVertices = [&](const char* row) {
+            for (int i = 0; i < vertexCount; ++i, row += vertexByteSize) {
                 if (i % 20000 == 0 && isCancelled()) return false;
-                qint64 offset = static_cast<qint64>(i) * vertexByteSize;
-                if (offset + vertexByteSize > bufSize) break;
-                if (offset + xOffset + xSize > bufSize || offset + yOffset + ySize > bufSize || offset + zOffset + zSize > bufSize) break;
-
-                float x = readCoord(vPtr + offset + xOffset, xSize);
-                float y = readCoord(vPtr + offset + yOffset, ySize);
-                float z = readCoord(vPtr + offset + zOffset, zSize);
-
-                QVector3D pos(x, y, z);
-                if (!isValidCoord3(pos)) pos = QVector3D(0, 0, 0);
-
-                Vertex v(pos);
-                if (hasColor && rOffset >= 0 && gOffset >= 0 && bOffset >= 0) {
-                    if (colorIsFloat) {
-                        if (offset + rOffset + rSize <= bufSize && offset + gOffset + gSize <= bufSize && offset + bOffset + bSize <= bufSize) {
-                            float r = readColorChannel(vPtr + offset + rOffset, rSize);
-                            float g = readColorChannel(vPtr + offset + gOffset, gSize);
-                            float b = readColorChannel(vPtr + offset + bOffset, bSize);
-                            v.color = QVector4D(r, g, b, 1.0f);
-                        }
-                    } else {
-                        if (offset + rOffset + 1 <= bufSize && offset + gOffset + 1 <= bufSize && offset + bOffset + 1 <= bufSize) {
-                            uint8_t r = *reinterpret_cast<const uint8_t*>(vPtr + offset + rOffset);
-                            uint8_t g = *reinterpret_cast<const uint8_t*>(vPtr + offset + gOffset);
-                            uint8_t b = *reinterpret_cast<const uint8_t*>(vPtr + offset + bOffset);
-                            v.color = QVector4D(r / 255.0f, g / 255.0f, b / 255.0f, 1.0f);
-                        }
-                    }
+                auto value = [&](int field) {
+                    const auto& f = vertexFields[field];
+                    return plyValue(row + f.offset, f.type);
+                };
+                QVector3D pos(value(xField), value(yField), value(zField));
+                Vertex v(isValidCoord3(pos) ? pos : QVector3D());
+                if (hasColor) {
+                    auto channel = [&](int field) {
+                        const auto t = vertexFields[field].type;
+                        // Floating channels are normalized; unsigned RGB uses its declared range.
+                        const double scale = t == PlyScalar::U16 ? 65535.0 :
+                            t == PlyScalar::U32 ? 4294967295.0 : plyInteger(t) ? 255.0 : 1.0;
+                        return float(value(field) / scale);
+                    };
+                    v.color = QVector4D(channel(rField), channel(gField), channel(bField), 1);
                 }
                 mesh.vertices.push_back(v);
             }
+            return true;
+        };
+        uchar* mapped = qEnvironmentVariableIntValue("3DMASTER_USE_MMAP") == 1
+            ? file.map(start, vertexBytes) : nullptr;
+        if (mapped) {
+            const bool ok = decodeVertices(reinterpret_cast<const char*>(mapped));
+            file.unmap(mapped);
+            if (!ok || !file.seek(start + vertexBytes)) return false;
+        } else {
+            const auto bytes = file.read(vertexBytes);
+            if (bytes.size() != vertexBytes || !decodeVertices(bytes.constData())) return false;
+        }
 
-            // 读取 Face 拓扑面片
-            if (faceCount > 0) {
-                for (int f = 0; f < faceCount; ++f) {
-                    if (f % 20000 == 0 && isCancelled()) return false;
-                    uint8_t nVerts = 0;
-                    if (file.read(reinterpret_cast<char*>(&nVerts), 1) != 1) break;
-                    if (nVerts < 3 || nVerts > 64) {
-                        // 若超过合理多边形边数，跳过该面对应字节以防溢出
-                        if (nVerts > 64) {
-                            file.seek(file.pos() + static_cast<qint64>(nVerts) * 4);
-                        }
-                        continue;
-                    }
-
-                    std::vector<uint32_t> fIndices(nVerts);
-                    bool faceIndicesOk = true;
-                    for (int k = 0; k < nVerts; ++k) {
-                        int32_t idx = 0;
-                        if (file.read(reinterpret_cast<char*>(&idx), 4) != 4) {
-                            faceIndicesOk = false;
-                            break;
-                        }
-                        if (idx < 0 || idx >= mesh.vertices.size()) {
-                            faceIndicesOk = false;
-                        } else {
-                            fIndices[k] = static_cast<uint32_t>(idx);
-                        }
-                    }
-                    if (!faceIndicesOk) continue;
-
-                    for (size_t t = 1; t + 1 < fIndices.size(); ++t) {
-                        mesh.indices.push_back(fIndices[0]);
-                        mesh.indices.push_back(fIndices[t]);
-                        mesh.indices.push_back(fIndices[t + 1]);
-                    }
+        for (int f = 0; f < faceCount; ++f) {
+            if (f % 20000 == 0 && isCancelled()) return false;
+            quint32 indices[64];
+            int n = 0;
+            for (const auto& field : faceFields) {
+                qint64 count = 1;
+                if (field.count != PlyScalar::Invalid) {
+                    char data[4];
+                    const int size = plySize(field.count);
+                    if (file.read(data, size) != size) return false;
+                    count = static_cast<qint64>(plyValue(data, field.count));
+                }
+                const int size = plySize(field.item);
+                if (count < 0 || count > (fileEnd - file.pos()) / size) return false;
+                if (!field.indices || count < 3 || count > 64) {
+                    if (file.skip(count * size) != count * size) return false;
+                    continue;
+                }
+                char data[64 * 4];
+                if (file.read(data, count * size) != count * size) return false;
+                n = int(count);
+                for (int k = 0; k < count; ++k) {
+                    const double index = plyValue(data + k * size, field.item);
+                    if (index < 0 || index >= vertexCount) { n = 0; break; }
+                    indices[k] = quint32(index);
                 }
             }
+            for (int t = 1; t + 1 < n; ++t)
+                mesh.indices << indices[0] << indices[t] << indices[t + 1];
         }
+        if (faceCount && mesh.indices.isEmpty()) return false;
     } else {
         // ASCII PLY
         QTextStream in(&file);
