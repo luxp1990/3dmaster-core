@@ -23,6 +23,8 @@
 ├── LICENSE                         # MIT 正文，其后附有 OCCT 说明
 ├── README.md
 ├── THIRD_PARTY_NOTICES.md          # 第三方组件清单草稿（非正式法律意见）
+├── tests/
+│   └── obj_loader_test.cpp         # mesh-only 解析回归测试
 ├── include/
 │   ├── i18n.h                      # 中英双语运行时切换（支持可选宿主 QSettings 读取）
 │   ├── model_data.h                # 网格、原型实例与包围盒数据结构
@@ -45,6 +47,25 @@ git -C core checkout v1.2.9
 ```
 
 在宿主 `CMakeLists.txt` 中通过 `add_subdirectory(.../core ...)` 引入并链接 `3dmaster_core`（支持传入 `OCCT_DIR` / `OCCT_INCLUDE_DIR` 或开启 `3DMASTER_CORE_DISABLE_OCCT`）。
+
+### 构建与测试
+本仓库可以脱离宿主单独构建。独立解析器测试只支持 mesh-only 配置（关闭 OCCT）。
+
+依赖：CMake 3.20+、C++17 编译器、Qt 6（Core / Gui / Widgets / OpenGL / OpenGLWidgets）。读取 3MF 还需要 Qt 私有头；在 Ubuntu 上通常由 `qt6-base-private-dev` 提供。
+
+```bash
+cmake -B build -S . -D3DMASTER_CORE_DISABLE_OCCT=ON -D3DMASTER_CORE_BUILD_TESTS=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+多配置生成器（如 Visual Studio）请改用 `cmake --build build --config Release` 和 `ctest --test-dir build -C Release --output-on-failure`。
+
+`3DMASTER_CORE_BUILD_TESTS=ON` 时必须同时设置 `3DMASTER_CORE_DISABLE_OCCT=ON`，否则 CMake 会报错。mesh-only 构建解析 STL / OBJ / PLY / OFF / 3MF；STEP / IGES / glTF 需要 OCCT。
+
+带 OCCT 的完整构建需要 OCCT 8.0.0，并通过 `-DOCCT_DIR=<OCCT 根目录>` 或 `-DOCCT_INCLUDE_DIR=<OCCT 头文件目录>` 指定。该构建目前没有独立单元测试。
+
+GitHub Actions 会在 `push` 到 `main`、`pull_request` 以及手动触发时，按上述 mesh-only 配置构建并运行测试。
 
 ### 版本号规则
 - **锁定同步版本（Lockstep Versioning）**：宿主插件版本与本仓 tag 对齐；当前最新为 **v1.2.9**（即 `3dmaster-seer` v1.2.9 与 `3dmaster-quicklook` v1.2.9 的 `core/` 子模块所指提交）。请检出本仓已经存在、且与所用宿主版本相同的 tag。
@@ -73,6 +94,8 @@ git -C core checkout v1.2.9
 ├── LICENSE                         # MIT text, followed by an OCCT notice
 ├── README.md
 ├── THIRD_PARTY_NOTICES.md          # Draft third-party inventory (not a legal opinion)
+├── tests/
+│   └── obj_loader_test.cpp         # Mesh-only parser regression tests
 ├── include/
 │   ├── i18n.h                      # Bilingual (zh/en) runtime i18n with optional host QSettings
 │   ├── model_data.h                # Mesh, prototype-instance, and bounds data structures
@@ -95,6 +118,25 @@ git -C core checkout v1.2.9
 ```
 
 The shell `CMakeLists.txt` adds `core/` via `add_subdirectory(...)` and links `3dmaster_core` (reusing the shell's `Qt6` and `OCCT_DIR` / `OCCT_INCLUDE_DIR` configuration, or `3DMASTER_CORE_DISABLE_OCCT=ON` for mesh-only test builds).
+
+### Build and Test
+This repository can be built on its own. The standalone parser tests run only in a mesh-only configuration (OCCT disabled).
+
+Requirements: CMake 3.20+, a C++17 compiler, and Qt 6 (Core / Gui / Widgets / OpenGL / OpenGLWidgets). 3MF loading also needs Qt private headers; on Ubuntu those typically come from `qt6-base-private-dev`.
+
+```bash
+cmake -B build -S . -D3DMASTER_CORE_DISABLE_OCCT=ON -D3DMASTER_CORE_BUILD_TESTS=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+With a multi-config generator such as Visual Studio, use `cmake --build build --config Release` and `ctest --test-dir build -C Release --output-on-failure`.
+
+`3DMASTER_CORE_BUILD_TESTS=ON` requires `3DMASTER_CORE_DISABLE_OCCT=ON`; CMake fails otherwise. A mesh-only build parses STL / OBJ / PLY / OFF / 3MF. STEP / IGES / glTF require OCCT.
+
+A full OCCT build needs OCCT 8.0.0, supplied with `-DOCCT_DIR=<OCCT root>` or `-DOCCT_INCLUDE_DIR=<OCCT include directory>`. That configuration currently has no standalone unit tests.
+
+GitHub Actions builds this mesh-only configuration and runs the tests on pushes to `main`, on pull requests, and on manual dispatch.
 
 ### Versioning Rule
 - **Lockstep Versioning**: host plugin versions align with this repository’s tags; the current latest is **v1.2.9** (the commit pinned as the `core/` submodule of `3dmaster-seer` v1.2.9 and `3dmaster-quicklook` v1.2.9). Check out a tag that exists here and matches the host release you are building.
