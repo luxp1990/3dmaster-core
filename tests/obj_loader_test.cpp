@@ -6,6 +6,8 @@
 #include <QFile>
 #include <QTemporaryDir>
 #include <cmath>
+#include <cstring>
+#include <limits>
 
 static bool checkModel(const QTemporaryDir& dir, const char* name,
                        const QByteArray& source, int triangles, int vertices,
@@ -69,6 +71,31 @@ static bool checkModel(const QTemporaryDir& dir, const char* name,
                     << "vertices" << (model ? model->totalVertices : 0)
                     << "failure signals" << failures;
     return passed;
+}
+
+static bool checkRejectedPath(const QString& path, const char* name)
+{
+    ModelDataPtr model;
+    int failures = 0;
+    ModelLoaderWorker loader(path);
+    QObject::connect(&loader, &ModelLoaderWorker::sigFinished, &loader,
+                     [&model](ModelDataPtr data) { model = std::move(data); });
+    QObject::connect(&loader, &ModelLoaderWorker::sigFailed, &loader,
+                     [&failures](const QString&) { ++failures; });
+    loader.startLoading();
+    const bool passed = !model && failures == 1;
+    if (!passed)
+        qCritical() << name << "failed: output model" << bool(model)
+                    << "failure signals" << failures;
+    return passed;
+}
+
+static QByteArray binaryStl(quint32 triangleCount, const QByteArray& triangles)
+{
+    QByteArray out(80, '\0');
+    out.append(reinterpret_cast<const char*>(&triangleCount), 4);
+    out.append(triangles);
+    return out;
 }
 
 int main(int argc, char** argv)
@@ -172,5 +199,53 @@ int main(int argc, char** argv)
         ok &= transformed.boundsMin == mn && transformed.boundsMax == mx
             && std::abs(transformed.boundingRadius - std::sqrt(2.f)*128.f) < .01f;
     }
+
+    // Empty, truncated, or unsupported inputs must fail without a partial model.
+    ok &= checkModel(dir, "empty.obj", QByteArray(), 0, 0);
+    ok &= checkModel(dir, "empty.stl", QByteArray(), 0, 0);
+    ok &= checkModel(dir, "empty.ply", QByteArray(), 0, 0);
+    ok &= checkModel(dir, "empty.off", QByteArray(), 0, 0);
+    ok &= checkModel(dir, "empty.3mf", QByteArray(), 0, 0);
+    ok &= checkModel(dir, "short.stl", QByteArray(40, 'x'), 0, 0);
+    ok &= checkModel(dir, "verts-only.obj", ordinary, 0, 0);
+    ok &= checkModel(dir, "garbage.obj", "this is not an obj\n", 0, 0);
+    ok &= checkModel(dir, "bad.ply", "not a ply\n", 0, 0);
+    ok &= checkModel(dir, "bad.off", "NOTOFF\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n", 0, 0);
+    ok &= checkModel(dir, "notzip.3mf", "this is not a zip archive", 0, 0);
+    ok &= checkModel(dir, "unsupported.xyz", ordinary, 0, 0);
+    ok &= checkRejectedPath(dir.filePath("missing.obj"), "missing.obj");
+    ok &= checkModel(dir, "mesh-only.step", "ISO-10303-21;", 0, 0);
+
+    const QByteArray asciiStl =
+        "solid t\n"
+        "facet normal 0 0 1\n"
+        " outer loop\n"
+        "  vertex 0 0 0\n"
+        "  vertex 1 0 0\n"
+        "  vertex 0 1 0\n"
+        " endloop\n"
+        "endfacet\n"
+        "endsolid t\n";
+    ok &= checkModel(dir, "ok-ascii.stl", asciiStl, 1, 3);
+    QByteArray emptyAscii = "solid empty\nendsolid empty\n";
+    while (emptyAscii.size() < 84)
+        emptyAscii.append(' ');
+    ok &= checkModel(dir, "empty-ascii.stl", emptyAscii, 0, 0);
+
+    float tri[12] = {0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+    QByteArray oneTri(reinterpret_cast<const char*>(tri), sizeof(tri));
+    oneTri.append(char(0));
+    oneTri.append(char(0));
+    ok &= checkModel(dir, "ok-binary.stl", binaryStl(1, oneTri), 1, 3);
+    ok &= checkModel(dir, "lying.stl", binaryStl(1000000, QByteArray(150, '\0')), 0, 0);
+    ok &= checkModel(dir, "truncated-binary.stl", binaryStl(1, oneTri.left(20)), 0, 0);
+    ok &= checkModel(dir, "zero-count.stl", binaryStl(0, QByteArray()), 0, 0);
+    QByteArray nanTri = oneTri;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    memcpy(nanTri.data() + 12, &nan, 4);
+    ok &= checkModel(dir, "nan-binary.stl", binaryStl(1, nanTri), 0, 0);
+
+    ok &= checkModel(dir, "ok.off", "OFF\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n", 1, 3);
+    ok &= checkModel(dir, "off-oob.off", "OFF\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 9\n", 0, 0);
     return ok ? 0 : 1;
 }
